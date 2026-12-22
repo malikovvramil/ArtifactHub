@@ -61,16 +61,18 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
         .iter()
         .map(|(path, sha1)| {
             let sha1 = sha1.clone().unwrap_or_default();
-            let (answer, name, origin) = match found.get(&sha1) {
-                Some((name, origin)) => ("listed", name.clone(), origin.clone()),
-                None if sha1.is_empty() || unanswered.contains(sha1.as_str()) => ("not asked", String::new(), String::new()),
-                None => ("not listed", String::new(), String::new()),
+            let (answer, known) = match found.get(&sha1) {
+                Some(known) => ("listed", known.clone()),
+                None if sha1.is_empty() || unanswered.contains(sha1.as_str()) => ("not asked", Known::default()),
+                None => ("not listed", Known::default()),
             };
-            vec![ingest::user_of_path(path).unwrap_or_default(), path.clone(), answer.into(), name, origin, sha1]
+            let user = ingest::user_of_path(path).unwrap_or_default();
+            vec![user, path.clone(), answer.into(), known.malware, known.name, known.origin, sha1]
         })
         .collect();
-    rows.sort_by_key(|r| (["not listed", "not asked", "listed"].iter().position(|s| *s == r[2]), r[1].clone()));
-    let columns = ["User", "path", "circl", "known_name", "listed_by", "sha1"];
+    // What CIRCL also saw among malware samples comes first, then what it does not know.
+    rows.sort_by_key(|r| (r[3].is_empty(), ["not listed", "not asked", "listed"].iter().position(|s| *s == r[2]), r[1].clone()));
+    let columns = ["User", "path", "circl", "in_malware_collection", "known_name", "listed_by", "sha1"];
     native::write_csv(&out.join("online.csv"), &columns, &rows)?;
     let listed = rows.iter().filter(|r| r[2] == "listed").count();
     Ok(Asked { files: rows.len(), hashes: hashes.len(), listed, unanswered: unanswered.len(), problem })
@@ -97,17 +99,27 @@ fn ask(hashes: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// SHA-1 (upper case) to the file name and the database that lists it.
-fn listed(body: &str) -> Result<HashMap<String, (String, String)>> {
+#[derive(Clone, Default)]
+struct Known {
+    name: String,
+    origin: String,
+    /// The malware sample collection that holds the same file. Not a verdict: ordinary files get
+    /// uploaded to them too.
+    malware: String,
+}
+
+/// SHA-1 (upper case) to what CIRCL says about it. Unknown hashes are left out of the answer.
+fn listed(body: &str) -> Result<HashMap<String, Known>> {
     let entries: Vec<serde_json::Value> = serde_json::from_str(body).context("the answer is not a list")?;
     let mut found = HashMap::new();
     for entry in entries {
         let text = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let sha1 = text("SHA-1").to_ascii_uppercase();
-        let (name, origin) = (text("FileName"), [text("db"), text("source")].into_iter().find(|s| !s.is_empty()).unwrap_or_default());
-        // An entry that only echoes the hash says nothing about it.
-        if !sha1.is_empty() && !(name.is_empty() && origin.is_empty()) {
-            found.insert(sha1, (name, origin));
+        // Some entries carry no file name or database, only other hashes or a malware list.
+        let says_something = entry.as_object().is_some_and(|o| o.keys().any(|k| k != "SHA-1" && k != "message" && k != "query"));
+        if !sha1.is_empty() && says_something {
+            let origin = [text("db"), text("source")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+            found.insert(sha1, Known { name: text("FileName"), origin, malware: text("KnownMalicious") });
         }
     }
     Ok(found)
@@ -119,10 +131,12 @@ mod tests {
 
     #[test]
     fn only_real_matches_count() {
-        let body = r#"[{"SHA-1":"aa11","FileName":"zoom.exe","db":"nsrl_modern"},{"SHA-1":"BB22"},{"message":"Non existing SHA1"}]"#;
+        let body = r#"[{"SHA-1":"aa11","FileName":"zoom.exe","db":"nsrl_modern"},{"SHA-1":"BB22"},{"message":"Non existing SHA1"},
+            {"SHA-1":"CC33","MD5":"x","KnownMalicious":"malshare.com"}]"#;
         let found = listed(body).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found["AA11"], ("zoom.exe".to_string(), "nsrl_modern".to_string()));
+        assert_eq!(found.len(), 2);
+        assert_eq!((found["AA11"].name.as_str(), found["AA11"].origin.as_str()), ("zoom.exe", "nsrl_modern"));
+        assert_eq!(found["CC33"].malware, "malshare.com");
         assert!(listed("<html>").is_err());
     }
 }

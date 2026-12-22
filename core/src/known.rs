@@ -116,6 +116,21 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
             ));
         }
     }
+    // Nor is a file left out that the online lookup also found among malware samples.
+    if tool_tables(case)?.iter().any(|t| t == "online_hashes") {
+        let found = columns_of(case, "online_hashes")?;
+        if found.iter().any(|c| c == "path") && found.iter().any(|c| c == "in_malware_collection") {
+            let odd = "coalesce(in_malware_collection, '') <> ''";
+            hide.push(format!(
+                "{} NOT IN (SELECT {} FROM online_hashes WHERE {odd})",
+                profile_key(&subject), profile_key(&text("path"))
+            ));
+            hide.push(format!(
+                "(contains({raw}, '/') OR {raw} NOT IN (SELECT regexp_extract({}, '[^/]*$') FROM online_hashes WHERE {odd}))",
+                plain(&text("path"))
+            ));
+        }
+    }
     Ok(Some(format!("NOT coalesce({}, false)", hide.join(" AND "))))
 }
 
