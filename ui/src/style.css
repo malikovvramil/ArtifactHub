@@ -110,3 +110,20 @@ aside { flex-shrink: 0; }
 .matrix tbody tr:hover { background: var(--panel); }
 .name-link { padding: 0; border: 0; background: none; color: var(--accent); }
 .wide { overflow-x: auto; }
+/* Long values such as e-mail bodies keep their line breaks. */
+dd.long { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; }
+/* File viewer */
+.viewer { width: calc(100vw - 32px); height: calc(100vh - 32px); max-width: none; max-height: none; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); flex-direction: column; }
+.viewer[open] { display: flex; }
+.viewer::backdrop { background: rgb(0 0 0 / 0.45); }
+.viewer-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.viewer-head > div:first-child { min-width: 0; word-break: break-all; user-select: text; }
+.viewer-head h2 { margin: 0; font-size: 15px; }
+.viewer-head p { margin: 2px 0 0; color: var(--dim); }
+.bad { color: light-dark(#a4161a, #ff8a8a); }
+.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; padding: 6px 12px; border-bottom: 1px solid var(--line); user-select: text; }
+.viewer-bar form { display: flex; gap: 6px; }
+.viewer-content { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 8px 12px; font: 12px/1.45 Consolas, monospace; user-select: text; }
+.viewer-content.wrapped { white-space: pre-wrap; overflow-wrap: anywhere; }
+.picture { flex: 1; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; padding: 8px; }
+.picture img { max-width: 100%; max-height: 100%; object-fit: contain; }

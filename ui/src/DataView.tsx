@@ -1,11 +1,14 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import { api, type Filter, type Page } from "./api";
-import { SearchEverywhere, Trace } from "./context";
-import { traceAs } from "./trace";
+import { api, type Filter, type Page, type Rule } from "./api";
+import { OpenFile, SearchEverywhere, Trace } from "./context";
+import { filePath, traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
 
 const SIZES = [100, 200, 500, 1000, 5000];
+
+/** Cell tooltip; an e-mail body or a message would otherwise cover the screen. */
+export const tip = (value: string | null) => (value && value.length > 300 ? `${value.slice(0, 300)}…` : value ?? "");
 
 // What each table looked like when it was last left.
 const views = new Map<string, { filter: Filter; offset: number }>();
@@ -25,14 +28,16 @@ type Props = {
   source: string;
   initial?: Partial<Filter>;
   hide?: string[];
+  /** Rules applied on top of the user's filter, without appearing in the filter bar. */
+  extra?: Rule[];
   onError: (s: string) => void;
   onSelect?: (row: Record<string, string>, set: (f: Filter) => void, reload: () => void) => void;
   toolbar?: React.ReactNode;
 };
-type Menu = { x: number; y: number; column: string; value: string };
+type Menu = { x: number; y: number; column: string; value: string; file: string | null };
 
 /** A filterable, sortable, paged view of one table; the database does the work. */
-export function DataView({ source, initial, hide = [], onError, onSelect, toolbar }: Props) {
+export function DataView({ source, initial, hide = [], extra, onError, onSelect, toolbar }: Props) {
   const fresh = initial && !used.has(initial);
   const [filter, setFilter] = useState<Filter>(() => (fresh ? { ...EMPTY, ...initial } : views.get(source)?.filter ?? { ...EMPTY, ...initial }));
   const [offset, setOffset] = useState(() => (fresh ? 0 : views.get(source)?.offset ?? 0));
@@ -50,6 +55,16 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
   const root = useRef<HTMLDivElement>(null);
   const search = useContext(SearchEverywhere);
   const trace = useContext(Trace);
+  const openFile = useContext(OpenFile);
+  const [applied, setApplied] = useState(extra);
+  // Other rows are hidden now, so the page, counts and export note no longer hold.
+  if (applied !== extra) {
+    setApplied(extra);
+    setOffset(0);
+    setFacets(undefined);
+    setSaved("");
+  }
+  const full = (f: Filter): Filter => (extra ? { ...f, rule: { any: false, items: [f.rule, ...extra] } } : f);
 
   useEffect(() => {
     if (initial) used.add(initial);
@@ -67,7 +82,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
     let current = true;
     setBusy(true);
     const timer = setTimeout(() => {
-      api.page(source, filter, offset, size).then(
+      api.page(source, full(filter), offset, size).then(
         (p) => {
           if (!current) return;
           setData(p);
@@ -86,7 +101,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
       current = false;
       clearTimeout(timer);
     };
-  }, [source, filter, offset, size, version]);
+  }, [source, filter, extra, offset, size, version]);
 
   // Esc closes what is open; Ctrl+F goes to the search box of the view on screen.
   useEffect(() => {
@@ -117,7 +132,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
     });
 
   const showValues = (column: string) =>
-    api.facets(source, column, filter).then((values) => setFacets({ column, values }), (e) => onError(String(e)));
+    api.facets(source, column, full(filter)).then((values) => setFacets({ column, values }), (e) => onError(String(e)));
 
   const select = (r: number) => {
     if (!data) return;
@@ -126,12 +141,15 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
     onSelect?.(row, change, () => setVersion((v) => v + 1));
   };
 
+  // In the Files table every row is a file, whichever cell was clicked.
+  const fileOfRow = (row: (string | null)[]) => (source === "files" && row[data?.columns.indexOf("path") ?? -1]) || null;
+
   const sort = (column: string) =>
     change({ ...filter, sort: column, descending: filter.sort === column ? !filter.descending : column === "ts_utc" });
 
   const exportAll = () => {
     setSaved("Exporting…");
-    api.export(source, filter).then(
+    api.export(source, full(filter)).then(
       ([path, rows]) => setSaved(`${rows.toLocaleString()} rows saved to ${path}`),
       (e) => {
         setSaved("");
@@ -181,12 +199,17 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
             <tbody>
               {data?.rows.map((row, r) => (
                 <tr key={r} className={selected === r ? "selected" : undefined} tabIndex={0}
-                  onClick={() => select(r)} onKeyDown={(e) => e.key === "Enter" && select(r)}>
+                  onClick={() => select(r)} onKeyDown={(e) => e.key === "Enter" && select(r)}
+                  onDoubleClick={() => {
+                    const file = fileOfRow(row);
+                    if (file) openFile(file);
+                  }}>
                   {shown.map(([c, i]) => (
-                    <td key={c} title={row[i] ?? ""}
+                    <td key={c} title={tip(row[i])}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setMenu({ x: e.clientX, y: e.clientY, column: c, value: row[i] ?? "" });
+                        const value = row[i] ?? "";
+                        setMenu({ x: e.clientX, y: e.clientY, column: c, value, file: fileOfRow(row) ?? filePath(c, value) });
                       }}>
                       {row[i]}
                     </td>
@@ -252,7 +275,8 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
         {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 250) }}>
+        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 280) }}>
+          <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
           <button disabled={!menu.value} onClick={() => where(menu.column, "contains", menu.value)}>Contains this</button>

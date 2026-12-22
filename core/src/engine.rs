@@ -2,11 +2,12 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{ingest, toolmgr};
-use anyhow::Result;
+use crate::{content, ingest, native, toolmgr};
+use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
@@ -87,12 +88,15 @@ fn parallel<J: Send, R: Send>(
 
 struct Launch<'a> {
     tool: &'a Tool,
-    info: &'a toolmgr::Status,
+    /// The external program; None for parsers built into this one.
+    info: Option<&'a toolmgr::Status>,
     root: PathBuf,
     target: PathBuf,
     number: usize,
     /// Set when the run reads one file from a user's profile.
     user: Option<String>,
+    /// Evidence path of the one file a built-in parser reads.
+    file: Option<String>,
 }
 
 struct Finished<'a> {
@@ -104,6 +108,11 @@ struct Finished<'a> {
     outcome: Result<i32>,
     seconds: f32,
     user: Option<String>,
+    file: Option<String>,
+}
+
+fn built_in(tool: &Tool) -> bool {
+    matches!(tool.mode.as_str(), "native" | "content")
 }
 
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
@@ -113,7 +122,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         .filter(|t| only.is_none_or(|ids| ids.contains(&t.id)))
         .collect();
     let (source, items) = scan(case, evidence, progress)?;
-    let names: Vec<String> = tools.iter().map(|t| t.exe.clone()).collect();
+    let names: Vec<String> = tools.iter().filter(|t| !built_in(t)).map(|t| t.exe.clone()).collect();
     progress("Checking tool signatures");
     let status = toolmgr::resolve(&names)?;
     std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
@@ -133,30 +142,45 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             progress(&format!("{}: no matching artifacts", tool.name));
             continue;
         }
-        let Some(info) = status.get(&tool.exe).filter(|s| s.signed) else {
+        let info = status.get(&tool.exe).filter(|s| s.signed);
+        if info.is_none() && !built_in(tool) {
             let why = if status.contains_key(&tool.exe) { "signature check failed" } else { "not found" };
             record(case, tool, "", "", why, None, &utc_now(case)?, "")?;
             progress(&format!("{}: {why}, skipped", tool.name));
             continue;
-        };
+        }
         // Tools may modify their copies (ESE logs, registry replay), so always start clean.
         let root = case.folder.join("extracted").join(&tool.id);
         if root.exists() {
             std::fs::remove_dir_all(&root)?;
         }
-        for item in items.iter().filter(|i| matches(&wanted, &i.path)) {
+        // Reads straight from the evidence, so nothing is copied for it.
+        if tool.mode == "content" {
+            launches.push(Launch { tool, info, root, target: PathBuf::new(), number: 1, user: None, file: None });
+            continue;
+        }
+        // An image can list a name more than once: the first entry with data is the file,
+        // whatever follows it (empty twins, leftovers) must not take its place.
+        let mut listed: Vec<&Item> = items.iter().filter(|i| matches(&wanted, &i.path)).collect();
+        listed.sort_by_key(|i| i.size == 0);
+        for item in listed {
             let dest = root.join(safe_relpath(&item.path));
             if seen.insert(dest.clone()) {
                 copies.push((item, dest));
             }
         }
-        let targets: Vec<(PathBuf, Option<String>)> = if tool.mode == "dir" {
-            vec![(root.clone(), None)]
+        let targets: Vec<(PathBuf, Option<String>, Option<String>)> = if tool.mode == "dir" {
+            vec![(root.clone(), None, None)]
         } else {
-            selected.iter().map(|i| (root.join(safe_relpath(&i.path)), ingest::user_of_path(&i.path))).collect()
+            let mut once = HashSet::new();
+            selected
+                .iter()
+                .filter(|i| once.insert(i.path.clone()))
+                .map(|i| (root.join(safe_relpath(&i.path)), ingest::user_of_path(&i.path), built_in(tool).then(|| i.path.clone())))
+                .collect()
         };
-        for (number, (target, user)) in targets.into_iter().enumerate() {
-            launches.push(Launch { tool, info, root: root.clone(), target, number: number + 1, user });
+        for (number, (target, user, file)) in targets.into_iter().enumerate() {
+            launches.push(Launch { tool, info, root: root.clone(), target, number: number + 1, user, file });
         }
     }
 
@@ -195,7 +219,11 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     parallel(
         launches,
         workers(4),
-        |launch| run_tool(case_folder_of(&launch), launch),
+        |launch| match launch.tool.mode.as_str() {
+            "content" => index_content(case_folder_of(&launch), launch, &source, &items),
+            "native" => run_parser(case_folder_of(&launch), launch),
+            _ => run_tool(case_folder_of(&launch), launch),
+        },
         |result: Finished| {
             progress(&format!(
                 "{} finished in {:.1} s ({}/{count})",
@@ -260,7 +288,8 @@ fn utc_text(time: SystemTime) -> String {
 }
 
 fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
-    let Launch { tool, info, root, target, number, user } = launch;
+    let Launch { tool, info, root, target, number, user, file } = launch;
+    let info = info.expect("external tools are resolved before launch");
     let out = case_folder.join("output").join(&tool.id).join(number.to_string());
     let tooldir = info.path.parent().unwrap_or(Path::new("."));
     let input_dir = target.parent().unwrap_or(&root).to_path_buf();
@@ -277,7 +306,57 @@ fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
     let started = utc_text(SystemTime::now());
     let clock = Instant::now();
     let outcome = execute(&info.path, &args, &out);
-    Finished { tool, sha256: info.sha256.clone(), command, out, started, outcome, seconds: clock.elapsed().as_secs_f32(), user }
+    Finished { tool, sha256: info.sha256.clone(), command, out, started, outcome, seconds: clock.elapsed().as_secs_f32(), user, file }
+}
+
+/// Run a parser of our own the way a tool is run: own folder, log, never fatal.
+fn in_process<'a>(case_folder: PathBuf, launch: Launch<'a>, what: String, work: impl FnOnce(&Launch, &Path) -> Result<String>) -> Finished<'a> {
+    let out = case_folder.join("output").join(&launch.tool.id).join(launch.number.to_string());
+    let started = utc_text(SystemTime::now());
+    let clock = Instant::now();
+    let outcome = (|| {
+        if out.exists() {
+            std::fs::remove_dir_all(&out)?;
+        }
+        std::fs::create_dir_all(&out)?;
+        // A damaged or hostile file must not take the whole run down.
+        let result = catch_unwind(AssertUnwindSafe(|| work(&launch, &out)))
+            .unwrap_or_else(|_| Err(anyhow!("the parser stopped on this file")));
+        let log = match &result {
+            Ok(text) => text.clone(),
+            Err(e) => format!("{e:#}"),
+        };
+        std::fs::write(out.join("tool.log"), log)?;
+        result.map(|_| 0)
+    })();
+    Finished {
+        tool: launch.tool,
+        sha256: String::new(),
+        command: what,
+        out,
+        started,
+        outcome,
+        seconds: clock.elapsed().as_secs_f32(),
+        user: launch.user,
+        file: launch.file,
+    }
+}
+
+fn run_parser(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
+    let what = format!("built-in {} {}", launch.tool.id, launch.target.display());
+    in_process(case_folder, launch, what, |launch, out| {
+        native::parse(&launch.tool.id, &launch.target, out)?;
+        Ok(String::new())
+    })
+}
+
+fn index_content<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "built-in file contents".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = content::index(source, &chosen, out)?;
+        Ok(format!("{} text files indexed, {} too large to read", done.read, done.too_large))
+    })
 }
 
 fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
@@ -324,7 +403,9 @@ fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
     for csv in csvs {
         // Some tools only say whose data it is in the output file name.
         let user = ingest::user_of_output(&csv).or_else(|| done.user.clone());
-        if let Err(error) = ingest::load_csv(case, &job, tool, &csv, user.as_deref()) {
+        let loaded = ingest::load_csv(case, &job, tool, &csv, user.as_deref())
+            .and_then(|()| ingest::note_origin(case, tool, &csv, done.file.as_deref(), &done.out));
+        if let Err(error) = loaded {
             let name = csv.file_name().unwrap_or_default().to_string_lossy();
             progress(&format!("{}: could not load {name}: {error}", tool.name));
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;

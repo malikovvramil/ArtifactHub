@@ -1,10 +1,14 @@
 pub mod ad1;
 pub mod case;
+pub mod content;
 pub mod correlate;
 pub mod defs;
 pub mod engine;
 pub mod evidence;
+pub mod files;
 pub mod ingest;
 pub mod native;
+pub mod outlook;
 pub mod query;
+pub mod skype;
 pub mod toolmgr;

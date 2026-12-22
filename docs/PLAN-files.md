@@ -6,6 +6,15 @@ FTK Imager lazım deyil. `core/src/ad1.rs` AD1-i özü oxuyur, tool-lar üçün 
 
 Heç bir mərhələ konkret lab-a bağlı deyil.
 
+## Edilib
+
+A, B, C, D və E mərhələləri hazırdır. Plandan fərqli olan yerlər:
+
+- Faylı tanımaq üçün image daxilindəki nömrə əvəzinə evidence yolu işlənir: ad təkrarlananda məlumatı olan ilk element götürülür.
+- PDF, DOCX və XLSX-in içi indekslənmir.
+- Outlook 2013+ `OST` oxunmur (`PST` oxunur).
+- Silinmiş və artıq heç bir qovluqda görünməyən məktublar və Skype mesajları bərpa edilmir.
+
 ## Təhlükəsizlik qaydaları
 
 - Sübut faylları etibarsız sayılır. App onları heç vaxt işə salmır və Windows-un defolt proqramı ilə açmır.

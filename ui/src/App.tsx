@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type Filter, type Kind } from "./api";
 import { CaseScreen } from "./Case";
-import { SearchEverywhere, Trace } from "./context";
+import { OpenFile, SearchEverywhere, Trace } from "./context";
 import { Entity, type Target } from "./Entity";
+import { FileView } from "./FileView";
 import { Programs } from "./Programs";
 import { forgetViews } from "./DataView";
 import { Overview } from "./Overview";
@@ -27,6 +28,8 @@ export function App() {
   const [jumps, setJumps] = useState<Partial<Record<Tab, Jump>>>({});
   const [request, setRequest] = useState<{ id: number; text: string }>();
   const [target, setTarget] = useState<Target>();
+  const [viewing, setViewing] = useState<string>();
+  const closeViewer = useCallback(() => setViewing(undefined), []);
 
   const show = (next: Tab) => {
     if (next === tab) return;
@@ -98,6 +101,7 @@ export function App() {
   return (
     <SearchEverywhere.Provider value={everywhere}>
     <Trace.Provider value={trace}>
+    <OpenFile.Provider value={setViewing}>
       <header>
         <strong>ArtifactHub</strong>
         <button disabled={past.length === 0} title="Alt+Left" onClick={back}>← Back</button>
@@ -139,6 +143,8 @@ export function App() {
           </section>
         </div>
       </div>
+      {viewing && <FileView key={viewing} path={viewing} onClose={closeViewer} />}
+    </OpenFile.Provider>
     </Trace.Provider>
     </SearchEverywhere.Provider>
   );

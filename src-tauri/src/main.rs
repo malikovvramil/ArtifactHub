@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use artifacthub_core::files::{self, Viewer};
 use artifacthub_core::{case::Case, correlate, engine, query, toolmgr};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ const GUI_TOOLS: [&str; 7] = [
 ];
 
 #[derive(Default, Clone)]
-struct App(Arc<Mutex<Option<Case>>>);
+struct App(Arc<Mutex<Option<Case>>>, Arc<Mutex<Viewer>>);
 
 type Answer<T> = Result<T, String>;
 
@@ -43,10 +44,11 @@ fn default_case_folder() -> String {
 
 #[tauri::command]
 async fn open_case(app: State<'_, App>, folder: String) -> Answer<String> {
-    let shared = app.0.clone();
+    let (shared, viewer) = (app.0.clone(), app.1.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let mut guard = shared.lock().map_err(|_| "restart the app".to_string())?;
         *guard = None;
+        *viewer.lock().map_err(|_| "restart the app".to_string())? = Viewer::default();
         let case = Case::open(&PathBuf::from(folder)).map_err(|e| e.to_string())?;
         let evidence = case.db.query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get::<_, String>(0));
         *guard = Some(case);
@@ -78,7 +80,10 @@ async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answe
 
 #[tauri::command]
 async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Vec<String>) -> Answer<()> {
+    // A new run may read different evidence; forget the old listing and copies.
+    let viewer = app.1.clone();
     with_case(app, move |case| {
+        *viewer.lock().map_err(|_| "restart the app")? = Viewer::default();
         let report = |m: &str| drop(handle.emit("progress", m));
         engine::run(case, &PathBuf::from(evidence), Some(&tools), &report)?;
         Ok(())
@@ -140,6 +145,51 @@ async fn report(app: State<'_, App>) -> Answer<String> {
     with_case(app, |case| Ok(query::report(case)?.to_string_lossy().into_owned())).await
 }
 
+/// Run work with the open case on one file of its evidence.
+async fn with_file<T: Send + 'static>(
+    app: State<'_, App>,
+    path: String,
+    work: impl FnOnce(&Case, &files::Opened) -> anyhow_like::Result<T> + Send + 'static,
+) -> Answer<T> {
+    let viewer = app.1.clone();
+    with_case(app, move |case| {
+        let file = viewer.lock().map_err(|_| "restart the app")?.open(case, &path)?;
+        work(case, &file)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn file_info(app: State<'_, App>, path: String) -> Answer<files::Info> {
+    with_file(app, path, |_, file| Ok(files::info(file)?)).await
+}
+
+/// Sent as raw bytes, which the screen receives as an ArrayBuffer.
+#[tauri::command]
+async fn file_bytes(app: State<'_, App>, path: String, offset: u64, length: u64) -> Answer<tauri::ipc::Response> {
+    with_file(app, path, move |_, file| Ok(tauri::ipc::Response::new(files::bytes(&file.local, offset, length)?))).await
+}
+
+#[tauri::command]
+async fn file_text(app: State<'_, App>, path: String) -> Answer<files::Text> {
+    with_file(app, path, |_, file| Ok(files::text(&file.local)?)).await
+}
+
+#[tauri::command]
+async fn sqlite_tables(app: State<'_, App>, path: String) -> Answer<Vec<(String, i64)>> {
+    with_file(app, path, |_, file| Ok(files::sqlite_tables(&file.local)?)).await
+}
+
+#[tauri::command]
+async fn sqlite_rows(app: State<'_, App>, path: String, table: String, offset: i64, limit: i64) -> Answer<files::Rows> {
+    with_file(app, path, move |_, file| Ok(files::sqlite_rows(&file.local, &table, offset, limit)?)).await
+}
+
+#[tauri::command]
+async fn save_copy(app: State<'_, App>, path: String) -> Answer<String> {
+    with_file(app, path, |case, file| Ok(files::save_copy(case, file)?.to_string_lossy().into_owned())).await
+}
+
 #[tauri::command]
 fn gui_tools() -> Vec<String> {
     let names: Vec<String> = GUI_TOOLS.map(String::from).to_vec();
@@ -169,7 +219,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
-            tables, report, gui_tools, open_tool
+            tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

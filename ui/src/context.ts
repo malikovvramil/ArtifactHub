@@ -6,3 +6,6 @@ export const SearchEverywhere = createContext<(text: string) => void>(() => {});
 
 /** Open the correlation page for a file, program, user or other value. */
 export const Trace = createContext<(kind: Kind, value: string) => void>(() => {});
+
+/** Show an evidence file (or a "case:" file) inside the app. */
+export const OpenFile = createContext<(path: string) => void>(() => {});

@@ -1,0 +1,25 @@
+id: skype
+name: Skype
+exe: ""
+wave: 3
+mode: native
+select: ['(^|/)Skype/(.*/)?main\.db$']
+also: ['(^|/)Skype/.*main\.db-(journal|wal|shm)$']
+args: []
+outputs:
+  - match: 'skype_messages\.csv$'
+    table: skype_messages
+    events:
+      - {time: Timestamp, type: "Skype message {Direction}", description: "{Author} to {Partner}: {Body}"}
+  - match: 'skype_transfers\.csv$'
+    table: skype_transfers
+    events:
+      - {time: StartTime, type: "Skype file transfer {Direction}", path: FilePath, description: "{FileName} with {Partner}"}
+  - match: 'skype_calls\.csv$'
+    table: skype_calls
+    events:
+      - {time: BeginTime, type: "Skype call {Direction}", description: "{Partner}"}
+  - match: 'skype_contacts\.csv$'
+    table: skype_contacts
+  - match: 'skype_accounts\.csv$'
+    table: skype_accounts

@@ -38,7 +38,7 @@ const QUESTIONS: Question[] = [
       where: [
         is("Category", "is", "System Info"),
         is("ValueName", "is one of",
-          "ComputerName|ProductName|EditionID|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|IPAddress|LastLoggedOnUser|LastUsedUsername"),
+          "ComputerName|ProductName|EditionID|CurrentVersion|CSDVersion|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|IPAddress|DhcpServer|LeaseObtainedTime|LeaseTerminatesTime|LastLoggedOnUser|LastUsedUsername"),
       ],
     }],
   },
@@ -82,6 +82,9 @@ const QUESTIONS: Question[] = [
       { title: "Jump lists", source: "jlecmd_automatic", sort: "LastModified", columns: ["Path", "LastModified", "AppIdDescription"] },
       { title: "Folders opened", source: "sbecmd_shellbags", sort: "LastInteracted", columns: ["AbsolutePath", "LastInteracted", "LastWriteTime"] },
       { title: "Deleted to Recycle Bin", source: "rbcmd_recyclebin", sort: "DeletedOn", columns: ["FileName", "FileSize", "DeletedOn"] },
+      // Present even when the record of the original name is not.
+      { title: "Files still inside the Recycle Bin", source: "files", columns: ["path", "size", "modified"],
+        where: [is("path", "contains", "$Recycle.Bin"), is("name", "starts with", "$R"), is("name", "does not end with", ".FileSlack")] },
       { title: "Deleted files still listed in the MFT", source: "mftecmd_mft", sort: "LastModified0x10",
         columns: ["FileName", "ParentPath", "FileSize", "Created0x10", "LastModified0x10"],
         where: [is("InUse", "is", "False"), is("IsDirectory", "is", "False")] },
@@ -104,6 +107,8 @@ const QUESTIONS: Question[] = [
     note: "Times named LOCAL are in the computer's time zone.",
     cards: [
       { title: "USB devices", source: "recmd_registry_usb", columns: ["DeviceDesc", "FriendlyName", "SerialNumber", "FirstInstalled", "LastConnected"] },
+      { title: "USB storage (with serial numbers)", source: "recmd_registry_usbstor",
+        columns: ["Manufacturer", "Title", "SerialNumber", "FirstInstalled", "LastConnected", "LastRemoved"] },
       { title: "Disks", source: "recmd_registry_scsi", columns: ["Title", "Manufacturer", "SerialNumber", "LastConnected"] },
       { title: "Volume names", source: "recmd_registry_volumeinfocache", columns: ["DriveName", "VolumeLabel", "Timestamp"] },
       { title: "Known networks", source: "recmd_registry_knownnetworks", columns: ["NetworkName", "FirstConnectLOCAL", "LastConnectedLOCAL", "GatewayMacAddress"] },
@@ -130,6 +135,17 @@ const QUESTIONS: Question[] = [
         columns: ["TimeCreated", "Channel", "EventId", "UserName"],
         where: [any(all(is("Channel", "is", "Security"), is("EventId", "is", "1102")), all(is("Channel", "is", "System"), is("EventId", "is", "104")))] },
       events("System time changed", "4616", "Security"),
+    ],
+  },
+  {
+    title: "Mail and chat",
+    note: "Read from Outlook and classic Skype files by the app itself. Times are UTC.",
+    cards: [
+      { title: "E-mails", source: "outlook_messages", sort: "Time", columns: ["Time", "Folder", "From", "To", "Subject", "Attachments"] },
+      { title: "E-mail attachments", source: "outlook_attachments", sort: "Time", columns: ["Time", "FileName", "Size", "From", "To", "Subject"] },
+      { title: "Skype messages", source: "skype_messages", sort: "Timestamp", columns: ["Timestamp", "Author", "Partner", "Body"] },
+      { title: "Skype contacts", source: "skype_contacts", columns: ["Contact", "DisplayName", "FullName", "Emails", "Country"] },
+      { title: "Skype file transfers", source: "skype_transfers", sort: "StartTime", columns: ["StartTime", "PartnerName", "FileName", "FilePath", "FileSize", "Status"] },
     ],
   },
   {
@@ -224,7 +240,7 @@ export function Overview({ onOpen, onError }: { onOpen: (source: string, filter:
 
   useEffect(() => {
     api.tables().then((list) => {
-      setTables(new Set(list.map(([t]) => t)));
+      setTables(new Set([...list.map(([t]) => t), "files"]));
       if (list.some(([t]) => t === "recmd_registry_profilelist")) {
         api.facets("recmd_registry_profilelist", "User", EMPTY).then(
           (values) => setUsers(values.map(([v]) => v).filter(Boolean).sort()),

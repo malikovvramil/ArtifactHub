@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+compressed-rtf = "1"
+encoding_rs = "0.8"
+outlook-pst = "1.2"
 duckdb = { version = "1", features = ["bundled"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 include_dir = "0.7"

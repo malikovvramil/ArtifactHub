@@ -6,7 +6,7 @@
   "build": { "frontendDist": "../ui/dist" },
   "app": {
     "windows": [{ "title": "ArtifactHub", "width": 1280, "height": 820, "minWidth": 900, "minHeight": 600 }],
-    "security": { "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost" }
+    "security": { "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": false, "icon": ["icons/icon.ico"] }
 }

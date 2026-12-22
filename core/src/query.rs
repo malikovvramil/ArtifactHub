@@ -237,6 +237,17 @@ fn prepare(case: &Case, name: &str, filter: &Filter) -> Result<Query> {
     Ok(Query { source, clause, values, time_columns })
 }
 
+/// The first word or "contains" value of the filter: what a long text is shown around.
+fn needle(filter: &Filter) -> String {
+    fn condition(rule: &Rule) -> Option<&str> {
+        match rule {
+            Rule::Group { items, .. } => items.iter().find_map(condition),
+            Rule::Condition { op, value, .. } => (op == "contains" && !value.is_empty()).then_some(value.as_str()),
+        }
+    }
+    filter.text.split_whitespace().next().or_else(|| filter.rule.as_ref().and_then(condition)).unwrap_or("").to_string()
+}
+
 /// The SELECT behind both a page and an export, without LIMIT.
 fn select(query: &Query, name: &str, filter: &Filter) -> String {
     let order = if query.source.columns.contains(&filter.sort) {
@@ -261,10 +272,20 @@ fn count(case: &Case, query: &Query) -> Result<i64> {
 pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -> Result<Page> {
     let query = prepare(case, name, filter)?;
     let total = count(case, &query)?;
-    let sql = format!("{} LIMIT {limit} OFFSET {offset}", select(&query, name, filter));
+    let mut sql = format!("{} LIMIT {limit} OFFSET {offset}", select(&query, name, filter));
+    let mut values = query.values.clone();
+    if name == "content" {
+        // A whole file per cell would make the page huge; show the part that matched.
+        sql = sql.replacen(
+            "CAST(\"text\" AS VARCHAR)",
+            "substr(\"text\", greatest(1, strpos(lower(\"text\"), lower(?)) - 80), 400)",
+            1,
+        );
+        values.insert(0, needle(filter));
+    }
     let mut stmt = case.db.prepare(&sql)?;
     let width = query.source.columns.len();
-    let rows = stmt.query_map(params_from_iter(&query.values), |r| (0..width).map(|i| r.get(i)).collect())?;
+    let rows = stmt.query_map(params_from_iter(&values), |r| (0..width).map(|i| r.get(i)).collect())?;
     let rows = rows.collect::<std::result::Result<_, _>>()?;
     Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns })
 }

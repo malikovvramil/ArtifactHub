@@ -97,6 +97,26 @@ pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path, user: Option<&s
     Ok(())
 }
 
+/// Built-in parsers do not write which file a row came from, so it is added here, and
+/// files they saved become "case:" paths the app can open.
+pub fn note_origin(case: &Case, tool: &Tool, csv: &Path, file: Option<&str>, out: &Path) -> Result<()> {
+    let Some(file) = file else { return Ok(()) };
+    let table = table_name(tool, csv)?;
+    let (t, known) = (quote(&table), columns(case, &table)?);
+    if !known.iter().any(|c| c == "SourceFile") {
+        case.db.execute_batch(&format!("ALTER TABLE {t} ADD COLUMN SourceFile VARCHAR"))?;
+    }
+    case.db.execute(&format!("UPDATE {t} SET SourceFile = ? WHERE SourceFile IS NULL"), params![file])?;
+    if known.iter().any(|c| c == "SavedAs") {
+        let folder = out.strip_prefix(&case.folder)?.to_string_lossy().replace('\\', "/");
+        case.db.execute(
+            &format!("UPDATE {t} SET SavedAs = ? || SavedAs WHERE SavedAs <> '' AND NOT starts_with(SavedAs, 'case:')"),
+            params![format!("case:{folder}/")],
+        )?;
+    }
+    Ok(())
+}
+
 /// Put remembered tags back; ones whose event is gone stay in kept_tags.
 fn restore_tags(case: &Case) -> Result<()> {
     const SAME: &str = "e.ts_utc = k.ts_utc AND e.event_type = k.event_type AND e.artifact = k.artifact \

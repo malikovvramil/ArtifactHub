@@ -21,6 +21,10 @@ pub fn write_csv(path: &Path, header: &[&str], rows: &[Vec<String>]) -> Result<(
     Ok(())
 }
 
-pub fn parse(id: &str, input: &Path, _out: &Path) -> Result<()> {
-    bail!("no built-in parser for {id}: {}", input.display())
+pub fn parse(id: &str, input: &Path, out: &Path) -> Result<()> {
+    match id {
+        "skype" => crate::skype::parse(input, out),
+        "outlook" => crate::outlook::parse(input, out),
+        _ => bail!("no built-in parser for {id}: {}", input.display()),
+    }
 }

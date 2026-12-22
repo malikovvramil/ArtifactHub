@@ -1,0 +1,11 @@
+# Not a program: the app reads the text inside users' files so that search can find it.
+id: content
+name: File contents (for search)
+exe: ""
+wave: 3
+mode: content
+select: ['^([^/]+/)?(Users|Documents and Settings)/']
+args: []
+outputs:
+  - match: 'content\.csv$'
+    table: content

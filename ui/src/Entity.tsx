@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type Filter, type Kind, type Link, type Page, type Profile } from "./api";
+import { tip } from "./DataView";
 import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
@@ -132,7 +133,7 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
           <tbody>
             {data.rows.map((row, r) => (
               <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
-                {at.map(([c, i]) => <td key={c} title={row[i] ?? ""}>{row[i]}</td>)}
+                {at.map(([c, i]) => <td key={c} title={tip(row[i])}>{row[i]}</td>)}
               </tr>
             ))}
           </tbody>

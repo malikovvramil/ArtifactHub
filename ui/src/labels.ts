@@ -15,6 +15,14 @@ const NAMES: Record<string, string> = {
   sbecmd_shellbags: "Folders opened (shellbags)",
   srum_network_usage: "Network usage per program",
   recmd_registry: "Registry (all entries)",
+  skype_messages: "Skype messages",
+  skype_contacts: "Skype contacts",
+  skype_accounts: "Skype accounts",
+  skype_transfers: "Skype file transfers",
+  skype_calls: "Skype calls",
+  outlook_messages: "E-mails",
+  outlook_attachments: "E-mail attachments",
+  content: "File contents",
 };
 const PREFIXES: [string, string][] = [
   ["recmd_registry_", "Registry: "],

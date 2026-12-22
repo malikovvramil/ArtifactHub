@@ -239,6 +239,16 @@ impl Source {
         }
     }
 
+    /// The whole file in memory; for small files only.
+    pub fn read(&self, item: &Item) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        match self {
+            Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut data)?,
+            Source::Folder(root) => data = std::fs::read(root.join(&item.path))?,
+        }
+        Ok(data)
+    }
+
     pub fn extract(&self, item: &Item, dest: &Path) -> Result<Extracted> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;

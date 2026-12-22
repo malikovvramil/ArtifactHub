@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { api, type Filter } from "./api";
+import { OpenFile } from "./context";
 import { DataView } from "./DataView";
 import { Fields } from "./Detail";
 import { EMPTY } from "./FilterBar";
+import { filePath } from "./trace";
 
 const shift = (ts: string, minutes: number) =>
   new Date(Date.parse(ts.slice(0, 19).replace(" ", "T") + "Z") + minutes * 60000).toISOString().slice(0, 19).replace("T", " ");
@@ -15,6 +17,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   const [tag, setTag] = useState("");
   const [note, setNote] = useState("");
   const [saved, setSaved] = useState("");
+  const openFile = useContext(OpenFile);
 
   const select = (row: Record<string, string>, set: Picked["set"], reload: Picked["reload"]) => {
     setPicked({ row, set, reload });
@@ -29,6 +32,8 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
 
   const report = () => api.report().then((path) => setSaved(`Saved to ${path}`), (e) => onError(String(e)));
   const file = picked?.row.path.split("\\").pop() ?? "";
+  // The row's own path column is not shown in the table, so offer it here.
+  const open = picked && filePath("path", picked.row.path);
 
   return (
     <section className="split">
@@ -41,6 +46,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
               ±5 minutes
             </button>
             <button disabled={!file} onClick={() => only("", "contains", file)}>Same file</button>
+            {open && <button onClick={() => openFile(open)}>Open file</button>}
             <button onClick={() => setPicked(undefined)}>Close</button>
           </div>
           <label>Tag<input value={tag} onChange={(e) => setTag(e.target.value)} /></label>
