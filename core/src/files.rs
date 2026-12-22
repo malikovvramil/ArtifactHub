@@ -175,6 +175,18 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
     if !image.is_empty() {
         return ("image", image);
     }
+    // Other formats worth naming, so a renamed file does not pass for something else.
+    let other = [
+        (&b"%PDF-"[..], "application/pdf"),
+        (b"PK\x03\x04", "application/zip"),
+        (b"7z\xBC\xAF\x27\x1C", "application/x-7z-compressed"),
+        (b"Rar!\x1A\x07", "application/vnd.rar"),
+        (b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", "application/x-ole-storage"),
+        (b"MZ\x90\x00", "application/x-msdownload"),
+    ];
+    if let Some((_, mime)) = other.iter().find(|(magic, _)| head.starts_with(magic)) {
+        return ("binary", mime);
+    }
     if utf16(head).is_some() {
         return ("text", "");
     }

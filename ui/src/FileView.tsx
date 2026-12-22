@@ -201,6 +201,30 @@ function SqliteView({ path }: { path: string }) {
   );
 }
 
+// What the content is, and the extensions that go with it.
+const FORMATS: Record<string, [string, string]> = {
+  "image/png": ["PNG image", "png"],
+  "image/jpeg": ["JPEG image", "jpg jpeg jfif"],
+  "image/gif": ["GIF image", "gif"],
+  "image/bmp": ["BMP image", "bmp dib"],
+  "image/webp": ["WebP image", "webp"],
+  "image/x-icon": ["Icon", "ico"],
+  "application/pdf": ["PDF document", "pdf"],
+  "application/zip": ["ZIP archive (also DOCX, XLSX, JAR)", "zip docx xlsx pptx jar apk odt ods odp xpi nupkg crx epub"],
+  "application/x-7z-compressed": ["7-Zip archive", "7z"],
+  "application/vnd.rar": ["RAR archive", "rar"],
+  "application/x-ole-storage": ["Old Office or Windows compound file", "doc xls ppt msg msi msp db automaticdestinations-ms"],
+  "application/x-msdownload": ["Windows program or library", "exe dll sys scr ocx cpl com efi mui drv ax pyd node"],
+};
+
+/** The content type in words, and whether the file name claims something else. */
+function formatOf(name: string, mime: string) {
+  const format = FORMATS[mime];
+  if (!format) return null;
+  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  return { label: format[0], mismatch: extension !== "" && !format[1].split(" ").includes(extension) };
+}
+
 const sizeText = (bytes: number) => {
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes;
@@ -284,6 +308,8 @@ export function FileView({ path, onClose }: { path: string; onClose: () => void 
               {info.md5_ok === true && "MD5 matches the image"}
               {info.md5_ok === false && <strong className="bad">MD5 does not match the image</strong>}
               {info.md5_ok === null && "MD5 not checked"}
+              {formatOf(info.name, info.mime) && ` · ${formatOf(info.name, info.mime)!.label}`}
+              {formatOf(info.name, info.mime)?.mismatch && <strong className="bad"> · the file extension does not match the content</strong>}
             </p>
           )}
         </div>
