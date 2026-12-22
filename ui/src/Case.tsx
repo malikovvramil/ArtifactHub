@@ -61,7 +61,7 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
     });
 
   const browse = async (directory: boolean) => {
-    const path = await pick({ directory, defaultPath: evidence || undefined, filters: directory ? undefined : [{ name: "AD1 image", extensions: ["ad1"] }] });
+    const path = await pick({ directory, defaultPath: evidence || undefined, filters: directory ? undefined : [{ name: "Image", extensions: ["ad1", "e01", "dd", "raw", "img", "001"] }] });
     if (typeof path === "string") setEvidence(path);
   };
 
@@ -77,10 +77,10 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
         </div>
       </label>
       <label>
-        Evidence (.ad1 file or triage folder)
+        Evidence (AD1 image, E01 or raw disk image, or triage folder)
         <div className="row">
           <input value={evidence} onChange={(e) => setEvidence(e.target.value)} />
-          <button onClick={() => browse(false)}>AD1…</button>
+          <button onClick={() => browse(false)}>Image…</button>
           <button onClick={() => browse(true)}>Folder…</button>
           <button className="primary" disabled={busy || !folder || !evidence} onClick={scan}>Scan</button>
         </div>

@@ -1,5 +1,6 @@
 //! Evidence sources. Both kinds are read-only and yield the same file records.
 use crate::ad1::{Ad1, Entry};
+use crate::disk::{self, Disk};
 use anyhow::{bail, Result};
 use md5::{Digest, Md5};
 use sha2::Sha256;
@@ -24,6 +25,7 @@ pub struct Item {
 pub enum Source {
     Ad1(Ad1, Vec<Entry>),
     Folder(PathBuf),
+    Disk(Box<Disk>),
 }
 
 /// Turn an evidence path into a relative path that cannot leave the target folder.
@@ -193,7 +195,10 @@ impl Source {
             let entries = image.entries()?;
             return Ok(Source::Ad1(image, entries));
         }
-        bail!("evidence must be a folder or an .ad1 file")
+        if disk::is_image(path) {
+            return Ok(Source::Disk(Box::new(Disk::open(path)?)));
+        }
+        bail!("evidence must be a folder, an .ad1 file or a disk image (.E01, .dd, .raw, .img, .001)")
     }
 
     pub fn items(&self) -> Vec<Item> {
@@ -212,7 +217,8 @@ impl Source {
                         created: ad1_time(a.get(&0x8)),
                         modified: ad1_time(a.get(&0x9)),
                         accessed: ad1_time(a.get(&0x7)),
-                        record: a.get(&0x3).cloned(),
+                        // AD1 keeps no MFT record number.
+                        record: None,
                         md5: a.get(&0x5001).cloned(),
                         sha1: a.get(&0x5002).cloned(),
                     }
@@ -236,6 +242,21 @@ impl Source {
                     })
                 })
                 .collect(),
+            Source::Disk(disk) => disk
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, f)| Item {
+                    path: f.path.clone(),
+                    size: f.size,
+                    index,
+                    created: f.created.clone(),
+                    modified: f.modified.clone(),
+                    accessed: f.accessed.clone(),
+                    record: Some(f.record.to_string()),
+                    ..Item::default()
+                })
+                .collect(),
         }
     }
 
@@ -245,6 +266,7 @@ impl Source {
         match self {
             Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut data)?,
             Source::Folder(root) => data = std::fs::read(root.join(&item.path))?,
+            Source::Disk(disk) => disk.copy_to(item.index, &mut data)?,
         }
         Ok(data)
     }
@@ -258,13 +280,23 @@ impl Source {
         };
         let file = io::BufWriter::new(file);
         let mut out = Hashing { inner: file, md5: Md5::new(), sha256: Sha256::new() };
-        match self {
-            Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut out)?,
-            Source::Folder(root) => {
-                io::copy(&mut std::fs::File::open(root.join(&item.path))?, &mut out)?;
+        let copied: Result<()> = (|| {
+            match self {
+                Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut out)?,
+                Source::Folder(root) => {
+                    io::copy(&mut std::fs::File::open(root.join(&item.path))?, &mut out)?;
+                }
+                Source::Disk(disk) => disk.copy_to(item.index, &mut out)?,
             }
+            out.flush()?;
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            // An empty or cut-off copy must not be parsed as if it were the file.
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
         }
-        out.flush()?;
         restore_times(out.inner.get_ref(), item)?;
         let md5 = format!("{:x}", out.md5.finalize());
         Ok(Extracted {

@@ -30,6 +30,10 @@ pub fn scan(case: &Case, evidence: &Path, progress: Progress) -> Result<(Source,
     check_location(&case.folder, evidence)?;
     progress("Reading evidence file list");
     let source = Source::open(evidence)?;
+    // A partition that was left out must not go unnoticed.
+    if let Source::Disk(disk) = &source {
+        disk.notes.iter().for_each(|note| progress(&format!("Disk image: {note}")));
+    }
     let items = source.items();
     case.set("evidence", &evidence.to_string_lossy())?;
     case.db.execute("DELETE FROM files", [])?;

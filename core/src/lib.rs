@@ -5,6 +5,7 @@ pub mod case;
 pub mod content;
 pub mod correlate;
 pub mod defs;
+pub mod disk;
 pub mod docs;
 pub mod engine;
 pub mod evidence;

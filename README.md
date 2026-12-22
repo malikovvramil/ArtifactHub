@@ -1,7 +1,12 @@
 ﻿# ArtifactHub
 
-One Windows app for Eric Zimmerman's forensic tools: import an AD1 image or a
-triage folder, run the parsers side by side, and search everything in one place.
+One Windows app for Eric Zimmerman's forensic tools: import an AD1 image, a disk
+image or a triage folder, run the parsers side by side, and search everything in
+one place.
+
+Disk images: E01, raw (`.dd`, `.raw`, `.img`) and split raw (`.001`), with MBR or
+GPT partitions. Only NTFS volumes are read. BitLocker volumes, EFS files and
+NTFS- or CompactOS-compressed files can not be read yet. VMDK is not supported.
 
 ## Build and run
 

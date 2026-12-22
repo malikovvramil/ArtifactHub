@@ -53,8 +53,10 @@ fn extract(evidence: &str, pattern: &str, out: &str) -> anyhow::Result<()> {
     let source = Source::open(&PathBuf::from(evidence))?;
     let pattern = regex::RegexBuilder::new(pattern).case_insensitive(true).build()?;
     for item in source.items().iter().filter(|i| pattern.is_match(&i.path)) {
-        let done = source.extract(item, &PathBuf::from(out).join(safe_relpath(&item.path)))?;
-        println!("{}  {}", item.size, done.path.display());
+        match source.extract(item, &PathBuf::from(out).join(safe_relpath(&item.path))) {
+            Ok(done) => println!("{}  {}", item.size, done.path.display()),
+            Err(e) => println!("{}  {}: not copied: {e}", item.size, item.path),
+        }
     }
     Ok(())
 }
