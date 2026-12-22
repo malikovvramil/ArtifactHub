@@ -32,7 +32,18 @@ export type Link = { source: string; group: string; strength: "exact" | "name"; 
 export type Profile = { kind: Kind; value: string; facts: [string, string][]; links: Link[] };
 export type Program = { name: string; sources: [string, number][]; last_run: string | null; users: string[] };
 
+export type FileInfo = { path: string; name: string; size: number; kind: "text" | "image" | "sqlite" | "binary"; mime: string; md5_ok: boolean | null };
+export type FileText = { text: string; truncated: boolean };
+export type Rows = { columns: string[]; rows: (string | null)[][] };
+
 export const api = {
+  // A path is an evidence path (either slash, with or without "C:"), or "case:..." for a file the case made.
+  fileInfo: (path: string) => invoke<FileInfo>("file_info", { path }),
+  fileBytes: (path: string, offset: number, length: number) => invoke<ArrayBuffer>("file_bytes", { path, offset, length }),
+  fileText: (path: string) => invoke<FileText>("file_text", { path }),
+  sqliteTables: (path: string) => invoke<[string, number][]>("sqlite_tables", { path }),
+  sqliteRows: (path: string, table: string, offset: number, limit: number) => invoke<Rows>("sqlite_rows", { path, table, offset, limit }),
+  saveCopy: (path: string) => invoke<string>("save_copy", { path }),
   profile: (kind: Kind, value: string) => invoke<Profile>("profile", { kind, value }),
   programs: () => invoke<Program[]>("programs"),
   defaultCaseFolder: () => invoke<string>("default_case_folder"),

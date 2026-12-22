@@ -5,5 +5,6 @@ pub mod defs;
 pub mod engine;
 pub mod evidence;
 pub mod ingest;
+pub mod native;
 pub mod query;
 pub mod toolmgr;

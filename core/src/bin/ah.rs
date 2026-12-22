@@ -1,12 +1,15 @@
 //! Command line: ah <evidence> <case folder> [tool ids...]
 //!               ah trace <case folder> <file|user|value> <what>
 //!               ah programs <case folder>
+//!               ah extract <evidence> <path pattern> <output folder>
+use artifacthub_core::evidence::{safe_relpath, Source};
 use artifacthub_core::{case::Case, correlate, engine, query};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
        ah trace <case folder> <file|user|value> <what>
-       ah programs <case folder>";
+       ah programs <case folder>
+       ah extract <evidence> <path pattern> <output folder>";
 
 /// A case that was already parsed; opening must not create an empty one.
 fn existing(folder: &str) -> anyhow::Result<Case> {
@@ -41,12 +44,24 @@ fn programs(folder: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Copy the evidence files whose path matches into a folder, without parsing anything.
+fn extract(evidence: &str, pattern: &str, out: &str) -> anyhow::Result<()> {
+    let source = Source::open(&PathBuf::from(evidence))?;
+    let pattern = regex::RegexBuilder::new(pattern).case_insensitive(true).build()?;
+    for item in source.items().iter().filter(|i| pattern.is_match(&i.path)) {
+        let done = source.extract(item, &PathBuf::from(out).join(safe_relpath(&item.path)))?;
+        println!("{}  {}", item.size, done.path.display());
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["trace", folder, kind, value] => return trace(folder, kind, value),
         ["programs", folder] => return programs(folder),
+        ["extract", evidence, pattern, out] => return extract(evidence, pattern, out),
         ["trace", ..] | [] | [_] => anyhow::bail!(USAGE),
         _ => {}
     }
