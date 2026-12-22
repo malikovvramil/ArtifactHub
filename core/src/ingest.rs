@@ -117,6 +117,45 @@ pub fn note_origin(case: &Case, tool: &Tool, csv: &Path, file: Option<&str>, out
     Ok(())
 }
 
+/// Turn the second, log-free registry run into a list of what the logs changed: the
+/// value the hive file holds beside the value after the logs are applied.
+pub fn note_log_changes(case: &Case) -> Result<()> {
+    const AFTER: &str = "recmd_registry";
+    const BEFORE: &str = "registry_without_logs";
+    if columns(case, BEFORE)?.is_empty() {
+        return Ok(());
+    }
+    let needed = ["HivePath", "KeyPath", "ValueName", "Description", "ValueData", "ValueData2", "ValueData3"];
+    let complete = |table: &str| -> Result<bool> {
+        let has = columns(case, table)?;
+        Ok(needed.iter().all(|c| has.iter().any(|h| h == c)))
+    };
+    if complete(AFTER)? && complete(BEFORE)? {
+        // One key and value can fill several rows, so each side is compared as a whole.
+        // A hive only one of the two runs could read says nothing about its logs.
+        let side = |table: &str, other: &str| {
+            format!(
+                "SELECT HivePath, KeyPath, coalesce(ValueName, '') AS ValueName, coalesce(Description, '') AS Description,
+                        string_agg(DISTINCT v, ' ; ' ORDER BY v) AS data
+                 FROM (SELECT *, concat_ws(' | ', ValueData, ValueData2, ValueData3) AS v FROM {table}
+                       WHERE HivePath IN (SELECT HivePath FROM {other}))
+                 GROUP BY ALL"
+            )
+        };
+        case.db.execute_batch(&format!(
+            "CREATE TABLE registry_log_changes AS
+             SELECT HivePath, KeyPath, ValueName, Description, b.data AS InHiveFile, a.data AS AfterLogs
+             FROM ({}) a FULL JOIN ({}) b USING (HivePath, KeyPath, ValueName, Description)
+             WHERE a.data IS DISTINCT FROM b.data
+             ORDER BY HivePath, KeyPath, ValueName",
+            side(AFTER, BEFORE),
+            side(BEFORE, AFTER),
+        ))?;
+    }
+    case.db.execute_batch(&format!("DROP TABLE {BEFORE}"))?;
+    Ok(())
+}
+
 /// Put remembered tags back; ones whose event is gone stay in kept_tags.
 fn restore_tags(case: &Case) -> Result<()> {
     const SAME: &str = "e.ts_utc = k.ts_utc AND e.event_type = k.event_type AND e.artifact = k.artifact \
@@ -296,7 +335,7 @@ mod tests {
         let users: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(users, ["bob", "ann", "-"]);
         assert_eq!(user_of_path("C/Users/jim/NTUSER.DAT").as_deref(), Some("jim"));
-        assert_eq!(user_of_output(Path::new("jim.tomato_UsrClass.csv")).as_deref(), Some("jim.tomato"));
+        assert_eq!(user_of_output(Path::new("jane.doe_UsrClass.csv")).as_deref(), Some("jane.doe"));
         drop(stmt);
         drop(case);
         let _ = std::fs::remove_dir_all(dir);

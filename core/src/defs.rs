@@ -41,6 +41,9 @@ pub struct Tool {
     pub args: Vec<String>,
     #[serde(default)]
     pub outputs: Vec<Output>,
+    /// Load only the CSV files that `outputs` names.
+    #[serde(default)]
+    pub only_listed: bool,
 }
 
 fn one() -> u8 {

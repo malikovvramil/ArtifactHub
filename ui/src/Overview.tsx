@@ -3,6 +3,7 @@ import { api, type Filter, type Page, type Rule } from "./api";
 import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
+import { useTime } from "./time";
 
 /** One ready-made answer: a table, the columns that matter and an optional filter. */
 type Card = {
@@ -32,7 +33,7 @@ const events = (title: string, ids: string, channel: string, more: Rule[] = []):
 const QUESTIONS: Question[] = [
   {
     title: "System",
-    note: "From the registry. Registry times are UTC.",
+    note: "From the registry, which stores times in UTC.",
     cards: [{
       title: "Computer", source: "recmd_registry", columns: ["ValueName", "ValueData"],
       where: [
@@ -139,13 +140,23 @@ const QUESTIONS: Question[] = [
   },
   {
     title: "Mail and chat",
-    note: "Read from Outlook and classic Skype files by the app itself. Times are UTC.",
+    note: "Read from Outlook and classic Skype files by the app itself. Times are stored as UTC.",
     cards: [
       { title: "E-mails", source: "outlook_messages", sort: "Time", columns: ["Time", "Folder", "From", "To", "Subject", "Attachments"] },
-      { title: "E-mail attachments", source: "outlook_attachments", sort: "Time", columns: ["Time", "FileName", "Size", "From", "To", "Subject"] },
+      { title: "E-mail attachments", source: "outlook_attachments", sort: "Time", columns: ["Time", "FileName", "Warning", "Size", "From", "To", "Subject"] },
       { title: "Skype messages", source: "skype_messages", sort: "Timestamp", columns: ["Timestamp", "Author", "Partner", "Body"] },
       { title: "Skype contacts", source: "skype_contacts", columns: ["Contact", "DisplayName", "FullName", "Emails", "Country"] },
       { title: "Skype file transfers", source: "skype_transfers", sort: "StartTime", columns: ["StartTime", "PartnerName", "FileName", "FilePath", "FileSize", "Status"] },
+    ],
+  },
+  {
+    title: "Hidden and changed",
+    note: "Files that hide or disguise something (open one to take the hidden part out), and registry values where the hive file and its transaction logs disagree.",
+    cards: [
+      { title: "Hidden or disguised files", source: "hidden_content", columns: ["severity", "path", "finding", "content", "preview"],
+        where: [is("severity", "is not", "low")] },
+      { title: "Registry values the transaction logs changed", source: "registry_log_changes",
+        columns: ["KeyPath", "ValueName", "InHiveFile", "AfterLogs"] },
     ],
   },
   {
@@ -178,6 +189,7 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
   const [data, setData] = useState<Page | null>();
   const [filter, setFilter] = useState<Filter>();
   const [error, setError] = useState("");
+  const time = useTime();
 
   useEffect(() => {
     let current = true;
@@ -215,11 +227,18 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
       </div>
       {unique.length === 0 ? <p className="note">Nothing found.</p> : (
         <div className="wide"><table>
-          <thead><tr>{at.map(([c]) => <th key={c}>{c}</th>)}</tr></thead>
+          <thead>
+            <tr>
+              {at.map(([c, i]) => {
+                const zone = time.tag(c, unique.map((r) => r[i]));
+                return <th key={c}>{c}{zone && <span className="zone">{zone}</span>}</th>;
+              })}
+            </tr>
+          </thead>
           <tbody>
             {unique.slice(0, ROWS).map((row, r) => (
               <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
-                {at.map(([c, i]) => <td key={c} title={row[i] ?? ""}>{row[i]}</td>)}
+                {at.map(([c, i]) => <td key={c} title={time.show(row[i], c)}>{time.show(row[i], c)}</td>)}
               </tr>
             ))}
           </tbody>

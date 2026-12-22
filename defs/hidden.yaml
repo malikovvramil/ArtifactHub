@@ -1,0 +1,11 @@
+# Not a program: the app looks inside users' files for appended, embedded and disguised content.
+id: hidden
+name: Hidden and disguised files
+exe: ""
+wave: 3
+mode: hidden
+select: ['^([^/]+/)?(Users|Documents and Settings|\$Recycle\.Bin)/']
+args: []
+outputs:
+  - match: 'hidden\.csv$'
+    table: hidden_content

@@ -5,6 +5,7 @@
 //!               ah view <case folder> <evidence file>
 use artifacthub_core::evidence::{safe_relpath, Source};
 use artifacthub_core::files::{self, Viewer};
+use artifacthub_core::hive::Hive;
 use artifacthub_core::{case::Case, correlate, engine, query};
 use std::path::PathBuf;
 
@@ -59,11 +60,25 @@ fn extract(evidence: &str, pattern: &str, out: &str) -> anyhow::Result<()> {
 }
 
 /// What the app's file viewer would show for one evidence file.
-fn view(folder: &str, path: &str) -> anyhow::Result<()> {
+fn view(folder: &str, path: &str, words: Option<&str>) -> anyhow::Result<()> {
     let case = existing(folder)?;
     let file = Viewer::default().open(&case, path)?;
     let info = files::info(&file)?;
     println!("{} {} bytes, {}, md5 ok: {:?}", info.name, info.size, info.kind, info.md5_ok);
+    for finding in files::inspect(path, &file)? {
+        println!("  [{}] {} {:?} {} {}", finding.severity, finding.reason, finding.offset, finding.length, finding.preview);
+    }
+    if info.kind == "registry" {
+        let hive = Hive::open(&file.local)?;
+        if let Some(words) = words {
+            for hit in hive.find(words).iter().take(20) {
+                println!("  {} \\ {}", hit.key, hit.value);
+                for value in hive.key(&hit.key)?.values.iter().filter(|v| v.name == hit.value) {
+                    println!("      {} = {} {}", value.name, value.data, value.note);
+                }
+            }
+        }
+    }
     if info.kind == "sqlite" {
         for (table, rows) in files::sqlite_tables(&file.local)? {
             println!("  {table}: {rows}");
@@ -79,7 +94,8 @@ fn main() -> anyhow::Result<()> {
     match words.as_slice() {
         ["trace", folder, kind, value] => return trace(folder, kind, value),
         ["programs", folder] => return programs(folder),
-        ["view", folder, path] => return view(folder, path),
+        ["view", folder, path] => return view(folder, path, None),
+        ["view", folder, path, words] => return view(folder, path, Some(words)),
         ["extract", evidence, pattern, out] => return extract(evidence, pattern, out),
         ["trace", ..] | [] | [_] => anyhow::bail!(USAGE),
         _ => {}

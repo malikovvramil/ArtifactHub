@@ -32,11 +32,31 @@ export type Link = { source: string; group: string; strength: "exact" | "name"; 
 export type Profile = { kind: Kind; value: string; facts: [string, string][]; links: Link[] };
 export type Program = { name: string; sources: [string, number][]; last_run: string | null; users: string[] };
 
-export type FileInfo = { path: string; name: string; size: number; kind: "text" | "image" | "sqlite" | "binary"; mime: string; md5_ok: boolean | null };
+export type FileInfo = { path: string; name: string; size: number; kind: "text" | "image" | "sqlite" | "registry" | "binary"; mime: string; md5_ok: boolean | null };
 export type FileText = { text: string; truncated: boolean };
 export type Rows = { columns: string[]; rows: (string | null)[][] };
 
+export type RegValue = { name: string; kind: string; data: string; note: string };
+export type RegKey = { path: string; last_written: string; subkeys: string[]; values: RegValue[]; dirty: boolean };
+export type RegHit = { key: string; value: string };
+
+export type ArchiveEntry = { name: string; size: number; modified: string; encrypted: boolean; folder: boolean };
+export type Archive = { format: string; entries: ArchiveEntry[]; encrypted: boolean; note: string };
+
+export type Finding = { severity: "high" | "medium" | "low"; reason: string; kind: string; offset: number | null; length: number; preview: string };
+
 export const api = {
+  fileInspect: (path: string) => invoke<Finding[]>("file_inspect", { path }),
+  fileCarve: (path: string, offset: number) => invoke<string>("file_carve", { path, offset }),
+  // null: not a document format whose text can be read.
+  fileDocument: (path: string) => invoke<string | null>("file_document", { path }),
+  fileDetails: (path: string) => invoke<[string, string][]>("file_details", { path }),
+  fileStrings: (path: string) => invoke<FileText>("file_strings", { path }),
+  archiveList: (path: string) => invoke<Archive>("archive_list", { path }),
+  // Returns the "case:..." path of the entry, ready for the viewer.
+  archiveOpen: (path: string, index: number) => invoke<string>("archive_open", { path, index }),
+  registryKey: (path: string, key: string) => invoke<RegKey>("registry_key", { path, key }),
+  registryFind: (path: string, words: string) => invoke<RegHit[]>("registry_find", { path, words }),
   // A path is an evidence path (either slash, with or without "C:"), or "case:..." for a file the case made.
   fileInfo: (path: string) => invoke<FileInfo>("file_info", { path }),
   fileBytes: (path: string, offset: number, length: number) => invoke<ArrayBuffer>("file_bytes", { path, offset, length }),

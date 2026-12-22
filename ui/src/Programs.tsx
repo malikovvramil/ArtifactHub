@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { api, type Program } from "./api";
 import { Trace } from "./context";
+import { useTime } from "./time";
 
 export type ProgramsProps = { onError: (s: string) => void };
 
@@ -20,6 +21,7 @@ type Sort = { key: string; descending: boolean };
 
 export function Programs({ onError }: ProgramsProps) {
   const trace = useContext(Trace);
+  const time = useTime();
   const [list, setList] = useState<Program[]>();
   const [failed, setFailed] = useState(false);
   const [text, setText] = useState("");
@@ -96,7 +98,7 @@ export function Programs({ onError }: ProgramsProps) {
             <tr>
               {header("name", "Program")}
               {present.map((s) => header(s.key, s.title, true))}
-              {header("last_run", "Last run (UTC)")}
+              {header("last_run", `Last run (${time.zone})`)}
               {header("users", "Users")}
             </tr>
           </thead>
@@ -105,7 +107,7 @@ export function Programs({ onError }: ProgramsProps) {
               <tr key={p.name}>
                 <td title={p.name}><button className="name-link" title={`Trace ${p.name}`} onClick={() => trace("file", p.name)}>{p.name}</button></td>
                 {present.map((s) => <td key={s.key} className="num">{rowsIn(p, s.key) || ""}</td>)}
-                <td>{p.last_run}</td>
+                <td>{time.show(p.last_run)}</td>
                 <td title={p.users.join(", ")}>{p.users.join(", ")}</td>
               </tr>
             ))}

@@ -2,7 +2,7 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{content, ingest, native, toolmgr};
+use crate::{content, hidden, ingest, native, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
@@ -112,7 +112,7 @@ struct Finished<'a> {
 }
 
 fn built_in(tool: &Tool) -> bool {
-    matches!(tool.mode.as_str(), "native" | "content")
+    matches!(tool.mode.as_str(), "native" | "content" | "hidden")
 }
 
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
@@ -155,7 +155,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             std::fs::remove_dir_all(&root)?;
         }
         // Reads straight from the evidence, so nothing is copied for it.
-        if tool.mode == "content" {
+        if tool.mode == "content" || tool.mode == "hidden" {
             launches.push(Launch { tool, info, root, target: PathBuf::new(), number: 1, user: None, file: None });
             continue;
         }
@@ -212,7 +212,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     progress(&format!("Extracted in {:.1} s", step.elapsed().as_secs_f32()));
 
     // The slow ones start first so they do not end up running alone at the end.
-    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "evtxecmd" | "srumecmd" | "recmd"));
+    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "evtxecmd" | "srumecmd" | "recmd" | "recmd_unlogged"));
     let step = Instant::now();
     let mut finished = Vec::new();
     let count = launches.len();
@@ -221,6 +221,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         workers(4),
         |launch| match launch.tool.mode.as_str() {
             "content" => index_content(case_folder_of(&launch), launch, &source, &items),
+            "hidden" => find_hidden(case_folder_of(&launch), launch, &source, &items),
             "native" => run_parser(case_folder_of(&launch), launch),
             _ => run_tool(case_folder_of(&launch), launch),
         },
@@ -246,10 +247,16 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     progress("Building timeline");
     ingest::relativise_sources(case)?;
     ingest::attribute_users(case)?;
+    ingest::note_log_changes(case)?;
     ingest::build_events(case, &load_all()?)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(())
+}
+
+fn listed(pattern: &str, csv: &Path) -> bool {
+    let name = csv.file_name().unwrap_or_default().to_string_lossy();
+    regex::RegexBuilder::new(pattern).case_insensitive(true).build().is_ok_and(|p| p.is_match(&name))
 }
 
 fn utc_now(case: &Case) -> Result<String> {
@@ -359,6 +366,15 @@ fn index_content<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, 
     })
 }
 
+fn find_hidden<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "built-in search for hidden content".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = hidden::scan(source, &chosen, out)?;
+        Ok(format!("{} files looked into, {} findings, {} too large to read", done.read, done.found, done.too_large))
+    })
+}
+
 fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
     if out.exists() {
         std::fs::remove_dir_all(out)?;
@@ -401,6 +417,9 @@ fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
     let log = done.out.join("tool.log");
     let job = record(case, tool, &done.sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
     for csv in csvs {
+        if tool.only_listed && !tool.outputs.iter().any(|o| listed(&o.pattern, &csv)) {
+            continue;
+        }
         // Some tools only say whose data it is in the output file name.
         let user = ingest::user_of_output(&csv).or_else(|| done.user.clone());
         let loaded = ingest::load_csv(case, &job, tool, &csv, user.as_deref())

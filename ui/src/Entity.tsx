@@ -4,6 +4,7 @@ import { tip } from "./DataView";
 import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
+import { useTime } from "./time";
 
 export type Target = { id: number; kind: Kind; value: string };
 export type EntityProps = {
@@ -52,6 +53,12 @@ const SHOWN = 4;
 /** One row per fact name; the same path written with `.\`, `C:\` or `/` counts once. */
 function Facts({ facts }: { facts: [string, string][] }) {
   const [open, setOpen] = useState<string[]>([]);
+  const time = useTime();
+  // A fact may be a time with its kind after it, as in "2016-06-21 02:24:12 (Run)"; sentences stay as they are.
+  const parts = (name: string, fact: string) => {
+    const [, stamp, kind = ""] = /^(.*?)( \([^()]*\))?$/.exec(fact) ?? [fact, fact];
+    return { text: time.show(stamp, name) + kind, zone: time.tag(name, [stamp]) };
+  };
   const byName = new Map<string, Map<string, string>>();
   for (const [name, fact] of facts) {
     const key = name === "Path" ? fact.replace(/\//g, "\\").replace(/^(\.\\|c:\\|\\)/i, "").toLowerCase() : fact;
@@ -69,7 +76,10 @@ function Facts({ facts }: { facts: [string, string][] }) {
             <tr key={name}>
               <th scope="row">{name}</th>
               <td>
-                {shown.map((v) => <div key={v}>{v}</div>)}
+                {shown.map((v) => {
+                  const { text, zone } = parts(name, v);
+                  return <div key={v}>{text}{zone && <span className="zone">{zone}</span>}</div>;
+                })}
                 {all.length > shown.length && <button onClick={() => setOpen([...open, name])}>Show all {all.length}</button>}
               </td>
             </tr>
@@ -90,6 +100,7 @@ type CardProps = {
 function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
   const [data, setData] = useState<Page>();
   const [error, setError] = useState("");
+  const time = useTime();
 
   useEffect(() => {
     let current = true;
@@ -129,11 +140,18 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
       {data && data.rows.length === 0 && <p className="note">No rows.</p>}
       {data && data.rows.length > 0 && (
         <div className="wide"><table>
-          <thead><tr>{at.map(([c]) => <th key={c}>{c}</th>)}</tr></thead>
+          <thead>
+            <tr>
+              {at.map(([c, i]) => {
+                const zone = time.tag(c, data.rows.map((r) => r[i]));
+                return <th key={c}>{c}{zone && <span className="zone">{zone}</span>}</th>;
+              })}
+            </tr>
+          </thead>
           <tbody>
             {data.rows.map((row, r) => (
               <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
-                {at.map(([c, i]) => <td key={c} title={tip(row[i])}>{row[i]}</td>)}
+                {at.map(([c, i]) => <td key={c} title={tip(time.show(row[i], c))}>{time.show(row[i], c)}</td>)}
               </tr>
             ))}
           </tbody>
@@ -154,6 +172,7 @@ export function Entity({ target, onOpen, onError }: EntityProps) {
   const [answer, setAnswer] = useState(0);
   const [busy, setBusy] = useState(false);
   const [row, setRow] = useState<Entry[]>();
+  const time = useTime();
   const latest = useRef(0);
 
   const trace = (nextKind: Kind, nextValue: string) => {
@@ -220,6 +239,7 @@ export function Entity({ target, onOpen, onError }: EntityProps) {
           <>
             <h2>{profile.value}</h2>
             {profile.facts.length > 0 && <Facts key={answer} facts={profile.facts} />}
+            {!time.utc && <p className="note">Times are shown in {time.zone}; a time written inside a sentence is still UTC.</p>}
             {profile.links.length === 0 && <p>Nothing mentions this.</p>}
             {profile.links.some((l) => l.strength !== "exact") && (
               <p className="note">“Name only” is not proof: a different file or account with the same name looks identical.</p>

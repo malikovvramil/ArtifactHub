@@ -15,6 +15,8 @@ const NAMES: Record<string, string> = {
   sbecmd_shellbags: "Folders opened (shellbags)",
   srum_network_usage: "Network usage per program",
   recmd_registry: "Registry (all entries)",
+  hidden_content: "Hidden and disguised files",
+  registry_log_changes: "Registry: changed by transaction logs",
   skype_messages: "Skype messages",
   skype_contacts: "Skype contacts",
   skype_accounts: "Skype accounts",

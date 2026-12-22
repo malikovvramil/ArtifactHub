@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { api, type Filter, type Page, type Rule } from "./api";
-import { OpenFile, SearchEverywhere, Trace } from "./context";
+import { DecodeValue, OpenFile, SearchEverywhere, Trace } from "./context";
+import { markUtc, useTime } from "./time";
 import { filePath, traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
@@ -56,6 +57,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const search = useContext(SearchEverywhere);
   const trace = useContext(Trace);
   const openFile = useContext(OpenFile);
+  const decode = useContext(DecodeValue);
+  const time = useTime();
   const [applied, setApplied] = useState(extra);
   // Other rows are hidden now, so the page, counts and export note no longer hold.
   if (applied !== extra) {
@@ -177,6 +180,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         {(filter.from || filter.to) && data && (
           <p className="note full">
             {data.time_columns.length ? `Time range checks: ${data.time_columns.join(", ")} (UTC unless a column says local)` : "This table has no time column."}
+            {!time.utc && data.time_columns.length > 0 && ` Enter From and To in UTC, not in ${time.zone}.`}
           </p>
         )}
         {saved && <p className="note full" role="status">{saved}</p>}
@@ -186,12 +190,15 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           <table>
             <thead>
               <tr>
-                {shown.map(([c]) => (
+                {shown.map(([c, i]) => (
                   <th key={c}>
                     <button className="head" onClick={() => sort(c)} title="Sort">
                       {c}{filter.sort === c ? (filter.descending ? " ↓" : " ↑") : ""}
                     </button>
                     <button className="head" aria-label={`Values of ${c}`} title="Values and counts" onClick={() => showValues(c)}>▾</button>
+                    {data && time.tag(c, data.rows.map((r) => r[i])) && (
+                      <span className="zone" title="Times in this column are shown in this zone">{time.zone}</span>
+                    )}
                   </th>
                 ))}
               </tr>
@@ -205,13 +212,13 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
                     if (file) openFile(file);
                   }}>
                   {shown.map(([c, i]) => (
-                    <td key={c} title={tip(row[i])}
+                    <td key={c} title={tip(time.show(row[i], c))}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         const value = row[i] ?? "";
                         setMenu({ x: e.clientX, y: e.clientY, column: c, value, file: fileOfRow(row) ?? filePath(c, value) });
                       }}>
-                      {row[i]}
+                      {time.show(row[i], c)}
                     </td>
                   ))}
                 </tr>
@@ -247,11 +254,11 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             </div>
             {facets.values.map(([value, count]) => (
               <div className="row" key={value}>
-                <button className="value" title={`Show only ${value}`} onClick={() => where(facets.column, "is", value)}>
-                  {value || "(empty)"}
+                <button className="value" title={`Show only ${time.show(value, facets.column)}`} onClick={() => where(facets.column, "is", value)}>
+                  {time.show(value, facets.column) || "(empty)"}
                 </button>
                 <span>{count.toLocaleString()}</span>
-                <button title="Exclude" aria-label={`Exclude ${value}`} onClick={() => where(facets.column, "is not", value)}>−</button>
+                <button title="Exclude" aria-label={`Exclude ${time.show(value, facets.column)}`} onClick={() => where(facets.column, "is not", value)}>−</button>
               </div>
             ))}
           </div>
@@ -275,7 +282,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 280) }}>
+        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 340)) }}>
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
@@ -286,7 +293,11 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             const as = traceAs(menu.column, menu.value);
             if (as) trace(as.kind, as.value);
           }}>Trace across all tools</button>
-          <button disabled={!menu.value} onClick={() => navigator.clipboard.writeText(menu.value)}>Copy</button>
+          <button disabled={!menu.value} onClick={() => decode(markUtc(menu.value, menu.column))}>Decode</button>
+          <button disabled={!menu.value} onClick={() => navigator.clipboard.writeText(time.show(menu.value, menu.column))}>Copy</button>
+          {time.show(menu.value, menu.column) !== menu.value && (
+            <button onClick={() => navigator.clipboard.writeText(menu.value)}>Copy original UTC value</button>
+          )}
         </div>
       )}
     </div>

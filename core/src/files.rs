@@ -19,7 +19,7 @@ pub struct Info {
     pub path: String,
     pub name: String,
     pub size: u64,
-    /// "text", "image", "sqlite" or "binary".
+    /// "text", "image", "sqlite", "registry" or "binary".
     pub kind: &'static str,
     pub mime: &'static str,
     pub md5_ok: Option<bool>,
@@ -140,6 +140,51 @@ impl Viewer {
     }
 }
 
+/// Take one entry of an opened archive into the case and name it as a "case:" path.
+pub fn archive_entry(case: &Case, path: &str, file: &Opened, index: usize) -> Result<String> {
+    let key = format!("{:x}", Sha256::digest(path.as_bytes()));
+    let inside = format!("view/entries/{}/{index}", &key[..16]);
+    let folder = case.folder.join(&inside);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    }
+    std::fs::create_dir_all(&folder)?;
+    let made = crate::archive::extract(&file.local, index, &folder)?;
+    let name = made.file_name().ok_or_else(|| anyhow!("the entry has no name"))?.to_string_lossy();
+    Ok(format!("case:{inside}/{name}"))
+}
+
+const MAX_INSPECT: u64 = 200 << 20;
+
+fn inspected(path: &str, file: &Opened) -> Result<(Vec<u8>, Vec<crate::hidden::Finding>)> {
+    if std::fs::metadata(&file.local)?.len() > MAX_INSPECT {
+        // An empty answer would read as "nothing hidden".
+        bail!("the file is larger than {} MB and was not checked", MAX_INSPECT >> 20);
+    }
+    let data = std::fs::read(&file.local)?;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let found = crate::hidden::inspect(name, &data);
+    Ok((data, found))
+}
+
+/// What the file hides, if anything.
+pub fn inspect(path: &str, file: &Opened) -> Result<Vec<crate::hidden::Finding>> {
+    Ok(inspected(path, file)?.1)
+}
+
+/// Copy the hidden part that starts at `offset` into the case and name it as a "case:" path.
+pub fn carve(case: &Case, path: &str, file: &Opened, offset: u64) -> Result<String> {
+    let (data, found) = inspected(path, file)?;
+    let part = found.iter().find(|f| f.offset == Some(offset)).ok_or_else(|| anyhow!("nothing hidden at that place"))?;
+    let bytes = data.get(offset as usize..(offset + part.length) as usize).ok_or_else(|| anyhow!("the part is cut short"))?;
+    let key = format!("{:x}", Sha256::digest(path.as_bytes()));
+    let inside = format!("view/carved/{}", &key[..16]);
+    std::fs::create_dir_all(case.folder.join(&inside))?;
+    let name = format!("at_{offset}.{}", part.extension);
+    std::fs::write(case.folder.join(&inside).join(&name), bytes).context("could not save the part (removed by antivirus?)")?;
+    Ok(format!("case:{inside}/{name}"))
+}
+
 fn utf16(head: &[u8]) -> Option<bool> {
     if head.starts_with(&[0xFF, 0xFE]) {
         return Some(true);
@@ -156,6 +201,9 @@ fn utf16(head: &[u8]) -> Option<bool> {
 fn sniff(head: &[u8]) -> (&'static str, &'static str) {
     if head.starts_with(b"SQLite format 3\0") {
         return ("sqlite", "");
+    }
+    if head.starts_with(b"regf") {
+        return ("registry", "");
     }
     let image = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"

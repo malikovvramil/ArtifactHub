@@ -1,11 +1,15 @@
 pub mod ad1;
+pub mod archive;
 pub mod case;
 pub mod content;
 pub mod correlate;
 pub mod defs;
+pub mod docs;
 pub mod engine;
 pub mod evidence;
 pub mod files;
+pub mod hidden;
+pub mod hive;
 pub mod ingest;
 pub mod native;
 pub mod outlook;

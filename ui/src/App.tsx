@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Filter, type Kind } from "./api";
 import { CaseScreen } from "./Case";
-import { OpenFile, SearchEverywhere, Trace } from "./context";
+import { DecodeValue, OpenFile, SearchEverywhere, Trace } from "./context";
+import { Decoder } from "./Decoder";
 import { Entity, type Target } from "./Entity";
 import { FileView } from "./FileView";
 import { Programs } from "./Programs";
@@ -9,9 +10,12 @@ import { forgetViews } from "./DataView";
 import { Overview } from "./Overview";
 import { Search } from "./Search";
 import { Tables } from "./Tables";
+import { TimeControl } from "./TimeControl";
 import { Timeline } from "./Timeline";
 
-const TABS = ["Case", "Overview", "Programs", "Trace", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
+const TABS = ["Case", "Overview", "Programs", "Trace", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "Decode", "EZ tools"] as const;
+// These work before a case is open.
+const ALWAYS: readonly Tab[] = ["Case", "Decode", "EZ tools"];
 type Tab = (typeof TABS)[number];
 type Jump = { id: number; source: string; initial: Partial<Filter> };
 
@@ -30,6 +34,7 @@ export function App() {
   const [target, setTarget] = useState<Target>();
   const [viewing, setViewing] = useState<string>();
   const closeViewer = useCallback(() => setViewing(undefined), []);
+  const [decoding, setDecoding] = useState<{ id: number; text: string }>();
 
   const show = (next: Tab) => {
     if (next === tab) return;
@@ -57,6 +62,11 @@ export function App() {
   const trace = (kind: Kind, value: string) => {
     setTarget({ id: Date.now(), kind, value });
     show("Trace");
+  };
+  const decode = (text: string) => {
+    setDecoding({ id: Date.now(), text });
+    setViewing(undefined); // The file viewer would cover the decoder.
+    show("Decode");
   };
   const loaded = () => {
     forgetViews();
@@ -102,18 +112,22 @@ export function App() {
     <SearchEverywhere.Provider value={everywhere}>
     <Trace.Provider value={trace}>
     <OpenFile.Provider value={setViewing}>
+    <DecodeValue.Provider value={decode}>
       <header>
         <strong>ArtifactHub</strong>
         <button disabled={past.length === 0} title="Alt+Left" onClick={back}>← Back</button>
         <nav>
           {TABS.map((t) => (
             <button key={t} className={t === tab ? "selected" : undefined}
-              disabled={!opened && t !== "Case" && t !== "EZ tools"} onClick={() => show(t)}>
+              disabled={!opened && !ALWAYS.includes(t)} onClick={() => show(t)}>
               {t}
             </button>
           ))}
         </nav>
-        {opened > 0 && <span className="case" title={folder}>{folder.split(/[\\/]/).filter(Boolean).pop()}</span>}
+        <span className="right">
+          <TimeControl />
+          {opened > 0 && <span className="case" title={folder}>{folder.split(/[\\/]/).filter(Boolean).pop()}</span>}
+        </span>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       {/* Views stay mounted once visited, so filters, pages and scroll positions survive. */}
@@ -133,6 +147,9 @@ export function App() {
         {pane("Artifacts", `${table?.id}`, <Tables open={table?.source} initial={table?.initial} onError={setError} />)}
         {pane("Files", `${jumps.Files?.id}`, <Tables fixed="files" initial={jumps.Files?.initial} onError={setError} />)}
         {pane("Tool runs", "", <Tables fixed="jobs" onError={setError} />)}
+        <div className={tab === "Decode" ? "pane" : "pane off"}>
+          <Decoder active={tab === "Decode"} request={decoding} />
+        </div>
         <div className={tab === "EZ tools" ? "pane" : "pane off"}>
           <section className="page">
             {gui.map((name) => (
@@ -144,6 +161,7 @@ export function App() {
         </div>
       </div>
       {viewing && <FileView key={viewing} path={viewing} onClose={closeViewer} />}
+    </DecodeValue.Provider>
     </OpenFile.Provider>
     </Trace.Provider>
     </SearchEverywhere.Provider>

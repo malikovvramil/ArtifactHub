@@ -32,7 +32,8 @@ const DEPTH_MAX: usize = 64;
 
 const MESSAGE_HEADER: [&str; 12] =
     ["Time", "Folder", "From", "To", "Cc", "Subject", "Body", "Attachments", "AttachmentCount", "Sent", "Received", "Headers"];
-const ATTACHMENT_HEADER: [&str; 9] = ["Time", "Folder", "From", "To", "Subject", "FileName", "Size", "SavedAs", "Problem"];
+const ATTACHMENT_HEADER: [&str; 11] =
+    ["Time", "Folder", "From", "To", "Subject", "FileName", "Size", "SavedAs", "Problem", "Warning", "Text"];
 
 /// Subject, times, sender, recipients and code page: enough to identify a message.
 const BASIC_PROPS: [u16; 17] = [
@@ -314,6 +315,10 @@ struct Attached {
     size: String,
     saved_as: String,
     problem: String,
+    /// What the attachment hides or pretends to be.
+    warning: String,
+    /// Words inside it, so that a search finds them.
+    text: String,
 }
 
 impl Run<'_> {
@@ -399,6 +404,8 @@ impl Run<'_> {
                 a.size.clone(),
                 a.saved_as.clone(),
                 a.problem.clone(),
+                a.warning.clone(),
+                a.text.clone(),
             ]);
         }
         self.text = self.text.saturating_add(mail.body.len() + mail.headers.len());
@@ -491,9 +498,18 @@ impl Run<'_> {
         match attachment.data() {
             Some(AttachmentData::Binary(data)) => {
                 row.size = data.buffer().len().to_string();
+                row.warning = crate::hidden::inspect(&row.name.replace(':', "_"), data.buffer())
+                    .into_iter()
+                    .filter(|f| f.severity != "low")
+                    .map(|f| f.reason)
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 self.saved += 1;
                 match self.write(&row.name, data.buffer()) {
-                    Ok(saved_as) => row.saved_as = saved_as,
+                    Ok(saved_as) => {
+                        row.text = self.words(&saved_as, data.buffer());
+                        row.saved_as = saved_as;
+                    }
                     Err(e) => row.problem = format!("could not be written: {e}"),
                 }
             }
@@ -522,6 +538,22 @@ impl Run<'_> {
                 };
             }
         }
+    }
+
+    /// Text of a saved document or text file, within the same total as message bodies.
+    fn words(&mut self, saved_as: &str, data: &[u8]) -> String {
+        const EACH: usize = 100_000;
+        if data.len() > 5 << 20 || self.text > TEXT_TOTAL_MAX {
+            return String::new();
+        }
+        let found = match crate::docs::document_text(&self.out.join(saved_as)) {
+            Ok(Some(text)) => Some(text),
+            Ok(None) => crate::files::decode(data),
+            Err(_) => None,
+        };
+        let text: String = found.unwrap_or_default().chars().filter(|c| *c != '\0').take(EACH).collect();
+        self.text = self.text.saturating_add(text.len());
+        text
     }
 
     /// Returns the path relative to `out`.

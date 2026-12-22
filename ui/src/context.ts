@@ -9,3 +9,6 @@ export const Trace = createContext<(kind: Kind, value: string) => void>(() => {}
 
 /** Show an evidence file (or a "case:" file) inside the app. */
 export const OpenFile = createContext<(path: string) => void>(() => {});
+
+/** Send a value to the decoder tab. */
+export const DecodeValue = createContext<(value: string) => void>(() => {});

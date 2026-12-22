@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{case::Case, correlate, engine, query, toolmgr};
+use artifacthub_core::{archive, case::Case, correlate, docs, engine, hidden, hive, query, toolmgr};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -186,6 +186,52 @@ async fn sqlite_rows(app: State<'_, App>, path: String, table: String, offset: i
 }
 
 #[tauri::command]
+async fn registry_key(app: State<'_, App>, path: String, key: String) -> Answer<hive::Key> {
+    with_file(app, path, move |_, file| Ok(hive::Hive::open(&file.local)?.key(&key)?)).await
+}
+
+#[tauri::command]
+async fn registry_find(app: State<'_, App>, path: String, words: String) -> Answer<Vec<hive::Hit>> {
+    with_file(app, path, move |_, file| Ok(hive::Hive::open(&file.local)?.find(&words))).await
+}
+
+#[tauri::command]
+async fn file_document(app: State<'_, App>, path: String) -> Answer<Option<String>> {
+    with_file(app, path, |_, file| Ok(docs::document_text(&file.local)?)).await
+}
+
+#[tauri::command]
+async fn file_details(app: State<'_, App>, path: String) -> Answer<Vec<(String, String)>> {
+    with_file(app, path, |_, file| Ok(docs::metadata(&file.local)?)).await
+}
+
+#[tauri::command]
+async fn file_strings(app: State<'_, App>, path: String) -> Answer<files::Text> {
+    with_file(app, path, |_, file| Ok(docs::strings(&file.local)?)).await
+}
+
+#[tauri::command]
+async fn archive_list(app: State<'_, App>, path: String) -> Answer<archive::Listing> {
+    with_file(app, path, |_, file| Ok(archive::list(&file.local)?)).await
+}
+
+/// Takes one entry out and returns the "case:" path the viewer opens it by.
+#[tauri::command]
+async fn archive_open(app: State<'_, App>, path: String, index: usize) -> Answer<String> {
+    with_file(app, path.clone(), move |case, file| Ok(files::archive_entry(case, &path, file, index)?)).await
+}
+
+#[tauri::command]
+async fn file_inspect(app: State<'_, App>, path: String) -> Answer<Vec<hidden::Finding>> {
+    with_file(app, path.clone(), move |_, file| Ok(files::inspect(&path, file)?)).await
+}
+
+#[tauri::command]
+async fn file_carve(app: State<'_, App>, path: String, offset: u64) -> Answer<String> {
+    with_file(app, path.clone(), move |case, file| Ok(files::carve(case, &path, file, offset)?)).await
+}
+
+#[tauri::command]
 async fn save_copy(app: State<'_, App>, path: String) -> Answer<String> {
     with_file(app, path, |case, file| Ok(files::save_copy(case, file)?.to_string_lossy().into_owned())).await
 }
@@ -219,7 +265,8 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
-            tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy
+            tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
+            file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

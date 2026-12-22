@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, validTime, type Filter } from "./api";
 import { EMPTY, TimeInput } from "./FilterBar";
 import { label } from "./labels";
+import { useTime } from "./time";
 
 type Props = {
   active: boolean;
@@ -19,6 +20,7 @@ export function Search({ active, request, onOpen, onError }: Props) {
   const [asked, setAsked] = useState<Filter>();
   const [hits, setHits] = useState<[string, number][]>();
   const [busy, setBusy] = useState(false);
+  const time = useTime();
 
   useEffect(() => {
     if (active) box.current?.focus();
@@ -56,6 +58,7 @@ export function Search({ active, request, onOpen, onError }: Props) {
         <TimeInput label="To" value={to} onChange={setTo} />
         <button className="primary" disabled={busy || !ready}>{busy ? "Searching…" : "Search"}</button>
       </form>
+      {!time.utc && <p className="note">From and To are UTC, not {time.zone}.</p>}
       {hits && hits.length === 0 && <p>Nothing matches.</p>}
       {asked && hits && hits.length > 0 && (
         <table>

@@ -1,0 +1,2 @@
+.hidden-found { max-height: 9rem; overflow: auto; padding: 0 1rem; }
+.hidden-found p { margin: 0.25rem 0; display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }

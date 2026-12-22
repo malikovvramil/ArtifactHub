@@ -1,6 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type FileInfo } from "./api";
+import { Hidden } from "./Hidden";
 import { tip } from "./DataView";
+import { TimeControl } from "./TimeControl";
+import { ArchiveView } from "./views/Archive";
+import { useBack, useLoad, Waiting } from "./views/common";
+import { DetailsView } from "./views/Details";
+import { DocumentView } from "./views/Document";
+import { RegistryView } from "./views/Registry";
+import { StringsView } from "./views/Strings";
+import { TextView } from "./views/Text";
 
 // Everything shown here comes from evidence: it is only ever rendered as text, or as an <img> from a blob.
 
@@ -8,35 +17,22 @@ const HEX_PAGE = 16 * 1024;
 const IMAGE_LIMIT = 30 * 1024 * 1024;
 const ROWS = 100;
 
-type View = "Text" | "Hex" | "Image" | "SQLite";
-const FIRST: Record<FileInfo["kind"], View> = { text: "Text", image: "Image", sqlite: "SQLite", binary: "Hex" };
+type View = "Registry" | "SQLite" | "Image" | "Document" | "Archive" | "Text" | "Hex" | "Details" | "Strings";
+const OFFICE = /\.(docx|xlsx|pptx|odt)$/i;
 
-/** Ask the backend once per change of `key`; an answer that arrives late is dropped. */
-function useLoad<T>(load: () => Promise<T>, key: string) {
-  const [state, setState] = useState<{ key?: string; data?: T; error?: string }>({});
-  useEffect(() => {
-    let current = true;
-    load().then(
-      (data) => current && setState({ key, data }),
-      (e) => current && setState({ key, error: String(e) }),
-    );
-    return () => void (current = false);
-  }, [key]);
-  return state.key === key ? state : {};
-}
-
-const Waiting = ({ error }: { error?: string }) =>
-  error ? <p className="error" role="alert">{error}</p> : <p className="note" role="status">Loading…</p>;
-
-function TextView({ path }: { path: string }) {
-  const { data, error } = useLoad(() => api.fileText(path), path);
-  if (!data) return <Waiting error={error} />;
-  return (
-    <>
-      {data.truncated && <p className="viewer-bar">Only the beginning of the file is shown. Use Hex or Save a copy for the rest.</p>}
-      {data.text ? <pre className="viewer-content wrapped" tabIndex={0}>{data.text}</pre> : <p className="note">No text to show.</p>}
-    </>
-  );
+/** The ways this file can be shown, and the one it opens in. */
+function viewsOf(info: FileInfo): { views: View[]; first: View } {
+  const zip = info.mime === "application/zip";
+  const special: View[] = [];
+  if (info.kind === "registry") special.push("Registry");
+  if (info.kind === "sqlite") special.push("SQLite");
+  if (info.kind === "image") special.push("Image");
+  if (info.mime === "application/pdf" || (zip && OFFICE.test(info.name))) special.push("Document");
+  if (zip || info.mime === "application/x-7z-compressed") special.push("Archive");
+  // A document stored under another name still has its words.
+  if (zip && !OFFICE.test(info.name)) special.push("Document");
+  const first = info.kind === "text" ? "Text" : special[0] ?? "Hex";
+  return { views: [...special, "Text", "Hex", "Details", "Strings"], first };
 }
 
 function dump(bytes: Uint8Array, start: number): string {
@@ -77,7 +73,7 @@ function HexView({ path, size, start, setStart }: HexProps) {
         <button disabled={start + HEX_PAGE >= size} onClick={() => setStart(last)}>Last</button>
         <span>{size === 0 ? "Empty file" : `Bytes ${hex(start)}–${hex(Math.min(start + HEX_PAGE, size) - 1)} of ${hex(size)}`}</span>
         <form onSubmit={(e) => { e.preventDefault(); if (offset !== null) setStart(offset - (offset % 16)); }}>
-          <input aria-label="Offset" placeholder="Offset: 4096 or 0x1000" value={wanted}
+          <input className="view-search" aria-label="Offset" placeholder="Offset: 4096 or 0x1000" value={wanted}
             aria-invalid={typed !== "" && offset === null} onChange={(e) => setWanted(e.target.value)} />
           <button disabled={offset === null}>Go</button>
         </form>
@@ -236,14 +232,24 @@ const sizeText = (bytes: number) => {
   return unit < 0 ? `${bytes} bytes` : `${value.toFixed(1)} ${units[unit]} (${bytes.toLocaleString()} bytes)`;
 };
 
+type Props = {
+  path: string;
+  onClose: () => void;
+  /** For an archive entry: the archive and entry it came from. */
+  from?: string;
+};
+
 /** One file over the current screen; the screen underneath is left as it was. */
-export function FileView({ path, onClose }: { path: string; onClose: () => void }) {
+export function FileView({ path, onClose, from }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { data: info, error } = useLoad(() => api.fileInfo(path), path);
   const [chosen, setChosen] = useState<View>();
+  // Views already looked at stay mounted, so their place and filters are kept.
+  const [seen, setSeen] = useState<View[]>([]);
   const [start, setStart] = useState(0);
   const [saved, setSaved] = useState<{ text: string; failed?: boolean }>();
   const [saving, setSaving] = useState(false);
+  const [part, setPart] = useState<string>();
 
   // A modal dialog keeps focus inside and gives it back on close.
   useLayoutEffect(() => {
@@ -252,30 +258,13 @@ export function FileView({ path, onClose }: { path: string; onClose: () => void 
     return () => node.close();
   }, []);
 
-  // Caught before the screen underneath sees them, so Esc and Back only close the viewer.
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || (e.altKey && e.key === "ArrowLeft")) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
-        e.stopPropagation();
-      }
-    };
-    const mouse = (e: MouseEvent) => {
-      if (e.button !== 3) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", key, true);
-    window.addEventListener("mouseup", mouse, true);
-    return () => {
-      window.removeEventListener("keydown", key, true);
-      window.removeEventListener("mouseup", mouse, true);
-    };
-  }, [onClose]);
+  // Esc and Back only close the innermost viewer; Ctrl+F goes to the box of the view on screen.
+  useBack(onClose, () => {
+    const box = dialog.current?.querySelector<HTMLInputElement>(".pane:not(.off) .view-search");
+    box?.focus();
+    box?.select();
+    return !!box;
+  });
 
   const save = () => {
     setSaving(true);
@@ -292,16 +281,37 @@ export function FileView({ path, onClose }: { path: string; onClose: () => void 
     );
   };
 
-  const name = info?.name ?? path.replace(/^case:/i, "").split(/[\\/]/).pop();
-  const views: View[] = ["Text", "Hex", ...(info?.kind === "image" ? (["Image"] as const) : []), ...(info?.kind === "sqlite" ? (["SQLite"] as const) : [])];
-  const view = info && (chosen ?? FIRST[info.kind]);
+  const name = info?.name ?? path.replace(/^case:/i, "").split(/[\\/]/).pop()!;
+  const shown = info && viewsOf(info);
+  const view = shown && (chosen ?? shown.first);
+  const choose = (next: View) => {
+    if (view) setSeen((s) => [...new Set([...s, view, next])]);
+    setChosen(next);
+  };
+
+  const content = (v: View, info: FileInfo) => {
+    switch (v) {
+      case "Registry": return <RegistryView path={path} />;
+      case "SQLite": return <SqliteView path={path} />;
+      case "Image": return <ImageView path={path} info={info} />;
+      case "Document": return <DocumentView path={path} />;
+      case "Archive":
+        return <ArchiveView path={path} name={from ?? info.name}
+          viewer={(entry, origin, close) => <FileView key={entry} path={entry} from={origin} onClose={close} />} />;
+      case "Text": return <TextView path={path} />;
+      case "Hex": return <HexView path={path} size={info.size} start={start} setStart={setStart} />;
+      case "Details": return <DetailsView path={path} />;
+      case "Strings": return <StringsView path={path} />;
+    }
+  };
 
   return (
-    <dialog ref={dialog} className="viewer" aria-label={`File ${name}`} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+    <dialog ref={dialog} className="viewer" aria-label={`File ${name}`}
+      onCancel={(e) => { if (e.target !== e.currentTarget) return; e.preventDefault(); onClose(); }}>
       <div className="viewer-head">
         <div>
           <h2>{name}</h2>
-          <p>{info?.path ?? path}</p>
+          <p>{from ?? info?.path ?? path}</p>
           {info && (
             <p>
               {sizeText(info.size)} ·{" "}
@@ -315,21 +325,26 @@ export function FileView({ path, onClose }: { path: string; onClose: () => void 
         </div>
         <div className="row">
           <button disabled={!info || saving} onClick={save}>{saving ? "Saving…" : "Save a copy"}</button>
-          <button onClick={onClose}>Close</button>
+          <button onClick={onClose}>{from ? "← Back" : "Close"}</button>
         </div>
       </div>
       {saved && <p className={saved.failed ? "error" : "viewer-bar"} role="status">{saved.text}</p>}
-      {!info || !view ? <Waiting error={error} /> : (
+      {info && <Hidden path={path} onOpen={setPart} />}
+      {part && <FileView key={part} path={part} from={`${from ?? name} › hidden part`} onClose={() => setPart(undefined)} />}
+      {!info || !shown || !view ? <Waiting error={error} /> : (
         <>
           <div className="viewer-bar">
-            {views.map((v) => (
-              <button key={v} className={v === view ? "selected" : undefined} aria-pressed={v === view} onClick={() => setChosen(v)}>{v}</button>
+            {shown.views.map((v) => (
+              <button key={v} className={v === view ? "selected" : undefined} aria-pressed={v === view} onClick={() => choose(v)}>{v}</button>
+            ))}
+            {/* The header's control is out of reach while this dialog is open. */}
+            <span className="viewer-time"><TimeControl /></span>
+          </div>
+          <div className="stack">
+            {shown.views.filter((v) => v === view || seen.includes(v)).map((v) => (
+              <div key={v} className={v === view ? "pane" : "pane off"}>{content(v, info)}</div>
             ))}
           </div>
-          {view === "Text" && <TextView path={path} />}
-          {view === "Hex" && <HexView path={path} size={info.size} start={start} setStart={setStart} />}
-          {view === "Image" && <ImageView path={path} info={info} />}
-          {view === "SQLite" && <SqliteView path={path} />}
         </>
       )}
     </dialog>

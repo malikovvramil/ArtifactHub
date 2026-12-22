@@ -1,16 +1,16 @@
 //! The text inside users' own files, so a search finds words and not just names.
 use crate::evidence::{Item, Source};
-use crate::{files, ingest, native};
+use crate::{docs, files, ingest, native};
 use anyhow::Result;
 use std::path::Path;
 
 /// Larger files are counted as skipped, not silently ignored.
 const MAX_SIZE: u64 = 5 << 20;
 const MAX_CHARS: usize = 200_000;
-/// Formats that are never plain text; reading them would only cost time.
-const BINARY: [&str; 34] = [
+/// Formats with no text to find; reading them would only cost time.
+const BINARY: [&str; 30] = [
     "jpg", "jpeg", "png", "gif", "bmp", "ico", "tif", "webp", "exe", "dll", "sys", "msi", "cab", "zip", "7z", "rar",
-    "gz", "jar", "pdf", "doc", "docx", "xlsx", "pptx", "db", "sqlite", "pst", "ost", "mp3", "mp4", "avi", "lnk", "pf",
+    "gz", "jar", "doc", "db", "sqlite", "pst", "ost", "mp3", "mp4", "avi", "lnk", "pf",
     "dat", "ttf",
 ];
 
@@ -34,7 +34,15 @@ pub fn index(source: &Source, items: &[&Item], out: &Path) -> Result<Indexed> {
         }
         // One unreadable file must not end the index.
         let Ok(data) = source.read(item) else { continue };
-        let Some(text) = files::decode(&data) else { continue };
+        let text = match docs::text_of_bytes(&data, name) {
+            Ok(Some(text)) => text,
+            Ok(None) => match files::decode(&data) {
+                Some(text) => text,
+                None => continue,
+            },
+            // A damaged or locked document has no text to index.
+            Err(_) => continue,
+        };
         let text: String = text.chars().filter(|c| *c != '\0').take(MAX_CHARS).collect();
         if text.trim().is_empty() {
             continue;
@@ -44,4 +52,31 @@ pub fn index(source: &Source, items: &[&Item], out: &Path) -> Result<Indexed> {
     }
     native::write_csv(&out.join("content.csv"), &["User", "path", "size", "text"], &rows)?;
     Ok(Indexed { read: rows.len(), too_large })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn words_inside_documents_are_indexed() {
+        let dir = std::env::temp_dir().join(format!("ah-content-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("in/a.docx")).unwrap());
+        zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"<d><p><r><t>findable words</t></r></p></d>").unwrap();
+        zip.finish().unwrap();
+        std::fs::write(dir.join("in/b.txt"), "plain words").unwrap();
+        std::fs::write(dir.join("in/c.pdf"), "%PDF-1.7 damaged").unwrap();
+
+        let source = Source::open(&dir.join("in")).unwrap();
+        let items = source.items();
+        let done = index(&source, &items.iter().collect::<Vec<_>>(), &dir.join("out")).unwrap();
+        assert_eq!((done.read, done.too_large), (2, 0));
+        let csv = std::fs::read_to_string(dir.join("out/content.csv")).unwrap();
+        assert!(csv.contains("findable words") && csv.contains("plain words"), "{csv}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

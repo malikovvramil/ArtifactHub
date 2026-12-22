@@ -1,0 +1,17 @@
+.decoder { align-items: stretch; }
+.decoder > * { flex-shrink: 0; width: min(980px, 100%); }
+.decoder textarea { font: 13px Consolas, monospace; resize: vertical; }
+.decoder .tools { align-items: center; justify-content: space-between; }
+.decoder .tools label { flex-direction: row; align-items: center; gap: 6px; width: auto; }
+.decoder .tools input { flex: 0 0 110px; }
+.decoder h2 { margin: 0 0 4px; font-size: 15px; }
+.decoder .note { margin: 0; padding: 0; }
+.decoder table { width: 100%; table-layout: fixed; }
+.decoder th { position: static; background: none; width: 270px; font-weight: 400; color: var(--dim); vertical-align: top; white-space: normal; }
+.decoder td { max-width: none; vertical-align: top; }
+.decoder td.value { font-family: Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.decoder td.value .note { margin-left: 12px; font-family: "Segoe UI", sans-serif; }
+/* A long value scrolls on its own instead of pushing everything else away. */
+.decoder td.value > div { max-height: 9em; overflow: auto; }
+.decoder td.act { width: 180px; text-align: right; }
+.decoder td.act button { padding: 0 8px; margin-left: 4px; font-size: 12px; }
