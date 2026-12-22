@@ -30,8 +30,18 @@ const NAMES: Record<string, string> = {
   outlook_messages: "E-mails",
   outlook_attachments: "E-mail attachments",
   content: "File contents",
+  mem_info: "Memory: system information",
+  mem_pslist: "Memory: processes",
+  mem_pstree: "Memory: process tree",
+  mem_psscan: "Memory: processes found by scanning",
+  mem_cmdline: "Memory: command lines",
+  mem_netscan: "Memory: network",
+  mem_svcscan: "Memory: services",
+  mem_malfind: "Memory: suspicious regions (malfind)",
+  mem_run_keys: "Memory: Run keys",
 };
 const PREFIXES: [string, string][] = [
+  ["mem_", "Memory: "],
   ["recmd_registry_", "Registry: "],
   ["sqlecmd_chromiumbrowser_", "Chrome/Edge: "],
   ["sqlecmd_firefox_", "Firefox: "],

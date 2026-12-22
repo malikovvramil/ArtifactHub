@@ -15,6 +15,7 @@ pub mod hidden;
 pub mod hive;
 pub mod ingest;
 pub mod known;
+pub mod memory;
 pub mod mhr;
 pub mod native;
 pub mod online;

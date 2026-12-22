@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, listen, pick, type Found } from "./api";
+import { api, listen, pick, type Found, type MemoryPlugin } from "./api";
 import { stopVt } from "./vt";
 
 type Props = {
@@ -8,7 +8,7 @@ type Props = {
   evidence: string;
   setEvidence: (s: string) => void;
   onError: (s: string) => void;
-  onOpened: () => void;
+  onOpened: (next?: "Overview" | "Artifacts") => void;
 };
 
 export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, onOpened }: Props) {
@@ -16,6 +16,20 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
   const [chosen, setChosen] = useState<Set<string>>(new Set());
   const [log, setLog] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [plugins, setPlugins] = useState<MemoryPlugin[]>([]);
+  const [wanted, setWanted] = useState<Set<string>>(new Set());
+  const [image, setImage] = useState("");
+  const [pagefile, setPagefile] = useState("");
+  const [offline, setOffline] = useState(() => localStorage.getItem("memoryOffline") === "true");
+
+  useEffect(() => {
+    api.memoryPlugins().then((list) => {
+      setPlugins(list);
+      setWanted(new Set(list.filter((p) => p.quick).map((p) => p.id)));
+    }, (e) => onError(String(e)));
+  }, []);
+  // A memory image belongs to the case folder it was opened with.
+  useEffect(() => { setImage(""); setPagefile(""); }, [folder]);
 
   useEffect(() => {
     const stop = listen<string>("progress", (e) => setLog((l) => [...l.slice(-300), e.payload]));
@@ -42,8 +56,45 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
     work(async () => {
       const known = await api.openCase(folder);
       if (known) setEvidence(known);
+      const [memory, swap] = await api.caseMemory();
+      setImage(memory);
+      setPagefile(swap);
       onOpened();
     });
+
+  const analyse = () =>
+    work(async () => {
+      setLog([]);
+      await api.openCase(folder);
+      await api.memoryRun(image, pagefile, [...wanted], offline);
+      onOpened("Artifacts");
+    });
+
+  const chooseFile = async (current: string, set: (s: string) => void, name: string, extensions: string[]) => {
+    const path = await pick({ defaultPath: current || undefined, filters: [{ name, extensions }, { name: "All files", extensions: ["*"] }] });
+    if (typeof path === "string") set(path);
+  };
+
+  const checklist = (list: MemoryPlugin[]) => (
+    <div className="checks">
+      {list.map((p) => (
+        <label key={p.id} className="check">
+          <input
+            type="checkbox"
+            disabled={busy || p.id === "info"}
+            checked={p.id === "info" || wanted.has(p.id)}
+            onChange={(e) => {
+              const next = new Set(wanted);
+              if (e.target.checked) next.add(p.id);
+              else next.delete(p.id);
+              setWanted(next);
+            }}
+          />
+          {p.name}
+        </label>
+      ))}
+    </div>
+  );
 
   const scan = () =>
     work(async () => {
@@ -115,6 +166,43 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
           </table>
           <button className="primary" disabled={busy || chosen.size === 0} onClick={run}>
             {busy ? "Working…" : "Run selected tools"}
+          </button>
+        </>
+      )}
+
+      <label>
+        Memory (RAM image), with or without the disk above
+        <div className="row">
+          <input value={image} onChange={(e) => setImage(e.target.value)} />
+          <button onClick={() => chooseFile(image, setImage, "Memory image", ["mem", "raw", "vmem", "dmp", "lime", "bin"])}>Image…</button>
+        </div>
+      </label>
+      {image && (
+        <>
+          <label>
+            Pagefile (optional)
+            <div className="row">
+              <input value={pagefile} onChange={(e) => setPagefile(e.target.value)} />
+              <button onClick={() => chooseFile(pagefile, setPagefile, "Pagefile", ["sys"])}>File…</button>
+            </div>
+          </label>
+          {checklist(plugins.filter((p) => p.quick))}
+          <details>
+            <summary>More plugins</summary>
+            {[...new Set(plugins.filter((p) => !p.quick).map((p) => p.group))].map((group) => (
+              <div key={group}>
+                <strong>{group}</strong>
+                {checklist(plugins.filter((p) => !p.quick && p.group === group))}
+              </div>
+            ))}
+          </details>
+          <label className="check" title="Without this, Windows symbol files are fetched from Microsoft the first time. Only their name and ID are sent.">
+            <input type="checkbox" checked={offline} disabled={busy}
+              onChange={(e) => { setOffline(e.target.checked); localStorage.setItem("memoryOffline", String(e.target.checked)); }} />
+            Offline: do not download Windows symbols
+          </label>
+          <button className="primary" disabled={busy || !folder} onClick={analyse}>
+            {busy ? "Working…" : "Analyse memory"}
           </button>
         </>
       )}

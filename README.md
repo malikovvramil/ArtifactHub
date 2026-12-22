@@ -24,6 +24,26 @@ Command line: `.\target\release\ah.exe <evidence> <case folder>`
 
 Tool definitions are in `defs\`, one YAML file per parser.
 
+## Memory images
+
+A Windows RAM image can be analysed on its own or added to a case that has a
+disk. The work is done by [Volatility 3](https://github.com/volatilityfoundation/volatility3),
+run as a separate program. Get `volatility3-win-exes-2.28.2.zip` from its release
+page and unpack it into `tools\volatility3\bin`. Only the `vol.exe` of that
+release is run.
+
+On the Case screen choose the image (and the pagefile, if you have it), tick the
+plugins and press **Analyse memory**. Results are the "Memory:" tables, the
+"Memory" page of the Overview and events in the same timeline as the disk.
+
+The first time, Volatility downloads Windows symbol files from Microsoft (their
+name and ID are sent, nothing from the image). Tick **Offline** to prevent this;
+analysis then needs the symbols already in `tools\volatility3\symbols`.
+
+Volatility has its own [license](https://github.com/volatilityfoundation/volatility3/blob/develop/LICENSE.txt)
+(VSL 1.0): software that runs it and reads its results must have its source
+published when it is given to others.
+
 ## Signatures and hashes
 
 "Signatures and known hashes" checks each program's Windows signature on this

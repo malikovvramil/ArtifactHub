@@ -61,13 +61,13 @@ pub fn inventory(items: &[Item]) -> Result<Vec<(Tool, usize)>> {
 }
 
 /// Workers for extraction and for running tools side by side.
-fn workers(limit: usize) -> usize {
+pub(crate) fn workers(limit: usize) -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get()).min(limit)
 }
 
 /// Run `work` over `jobs` on a few threads; results come back on the calling thread,
 /// which is the only one that touches the database and the progress callback.
-fn parallel<J: Send, R: Send>(
+pub(crate) fn parallel<J: Send, R: Send>(
     jobs: Vec<J>,
     threads: usize,
     work: impl Fn(J) -> R + Sync,
@@ -135,9 +135,14 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     progress("Checking tool signatures");
     let status = toolmgr::resolve(&names)?;
     std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
-    case.db.execute_batch("DELETE FROM jobs; DELETE FROM outputs; DELETE FROM extracted;")?;
-    for table in ingest::tool_tables(case)? {
-        case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(&table)))?;
+    // What a memory run made stays: its jobs and tables start with "mem_".
+    case.db.execute_batch(
+        "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_');
+         DELETE FROM outputs WHERE job_id NOT IN (SELECT id FROM jobs);
+         DELETE FROM extracted;",
+    )?;
+    for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_")) {
+        case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(table)))?;
     }
 
     let mut copies: Vec<(&Item, PathBuf)> = Vec::new();
@@ -261,7 +266,9 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     ingest::relativise_sources(case)?;
     ingest::attribute_users(case)?;
     ingest::note_log_changes(case)?;
-    ingest::build_events(case, &load_all()?)?;
+    let mut every = load_all()?;
+    every.extend(crate::memory::tools()?);
+    ingest::build_events(case, &every)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(())
@@ -277,7 +284,7 @@ fn utc_now(case: &Case) -> Result<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record(case: &Case, tool: &Tool, sha: &str, command: &str, status: &str, code: Option<i32>, started: &str, log: &str) -> Result<String> {
+pub(crate) fn record(case: &Case, tool: &Tool, sha: &str, command: &str, status: &str, code: Option<i32>, started: &str, log: &str) -> Result<String> {
     let count: i64 = case.db.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))?;
     let id = format!("{}-{}", tool.id, count + 1);
     case.db.execute(
@@ -303,7 +310,7 @@ fn case_folder_of(launch: &Launch) -> PathBuf {
     launch.root.ancestors().nth(2).map(Path::to_path_buf).unwrap_or_default()
 }
 
-fn utc_text(time: SystemTime) -> String {
+pub(crate) fn utc_text(time: SystemTime) -> String {
     crate::evidence::unix_time(Ok(time)).unwrap_or_default()
 }
 

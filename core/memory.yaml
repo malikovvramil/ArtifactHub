@@ -1,0 +1,52 @@
+# Volatility 3 plugins the app can run. Each one fills the table mem_<id>.
+# quick: ticked by default.
+- {id: info, plugin: windows.info, group: System, name: "System information", quick: true}
+- id: pslist
+  plugin: windows.pslist
+  group: Processes
+  name: "Processes"
+  quick: true
+  events:
+    - {time: CreateTime, type: "Process started (memory)", path: ImageFileName, description: "{ImageFileName} PID {PID}, parent {PPID}"}
+    - {time: ExitTime, type: "Process ended (memory)", path: ImageFileName, description: "{ImageFileName} PID {PID}, parent {PPID}"}
+- {id: pstree, plugin: windows.pstree, group: Processes, name: "Process tree", quick: true}
+- {id: psscan, plugin: windows.psscan, group: Processes, name: "Processes found by scanning (also ended and hidden)", quick: true}
+- {id: cmdline, plugin: windows.cmdline, group: Processes, name: "Command lines", quick: true}
+- id: netscan
+  plugin: windows.netscan
+  group: Network
+  name: "Network connections and ports"
+  quick: true
+  events:
+    - {time: ConnectionTime, type: "TCP connection or port (memory)", path: Owner, description: "{Proto} {LocalAddr}:{LocalPort} -> {ForeignAddr}:{ForeignPort} {State} {Owner} PID {PID}"}
+- {id: svcscan, plugin: windows.svcscan, group: Persistence, name: "Services", quick: true}
+- {id: malfind, plugin: windows.malware.malfind, group: "Injected and hidden", name: "Suspicious memory regions (malfind)", quick: true}
+
+- {id: dlllist, plugin: windows.dlllist, group: Processes, name: "Loaded DLLs"}
+- {id: handles, plugin: windows.handles, group: Processes, name: "Open handles (slow)"}
+- {id: getsids, plugin: windows.getsids, group: Processes, name: "Accounts of processes"}
+- {id: envars, plugin: windows.envars, group: Processes, name: "Environment variables"}
+- {id: privileges, plugin: windows.privileges, group: Processes, name: "Privileges"}
+- {id: psxview, plugin: windows.malware.psxview, group: "Injected and hidden", name: "Compare process lists (psxview)"}
+- {id: hollow, plugin: windows.malware.hollowprocesses, group: "Injected and hidden", name: "Hollowed processes"}
+- {id: ldrmodules, plugin: windows.malware.ldrmodules, group: "Injected and hidden", name: "Unlinked modules (ldrmodules)"}
+- {id: modules, plugin: windows.modules, group: "Injected and hidden", name: "Kernel modules"}
+- {id: modscan, plugin: windows.modscan, group: "Injected and hidden", name: "Kernel modules found by scanning"}
+- {id: driverscan, plugin: windows.driverscan, group: "Injected and hidden", name: "Drivers"}
+- {id: svcdiff, plugin: windows.malware.svcdiff, group: "Injected and hidden", name: "Hidden services"}
+- id: run_keys
+  plugin: windows.registry.printkey
+  group: Persistence
+  name: "Run keys"
+  args: ["--key", 'Software\Microsoft\Windows\CurrentVersion\Run']
+- {id: scheduled_tasks, plugin: windows.registry.scheduled_tasks, group: Persistence, name: "Scheduled tasks"}
+- {id: userassist, plugin: windows.registry.userassist, group: "User activity", name: "UserAssist"}
+- {id: shimcache, plugin: windows.shimcachemem, group: "User activity", name: "Shimcache"}
+- {id: cmdscan, plugin: windows.cmdscan, group: "User activity", name: "Typed commands"}
+- {id: consoles, plugin: windows.consoles, group: "User activity", name: "Console screen contents"}
+- {id: filescan, plugin: windows.filescan, group: Files, name: "Files in memory"}
+- {id: mftscan, plugin: windows.mftscan.MFTScan, group: Files, name: "MFT records in memory"}
+- {id: hivelist, plugin: windows.registry.hivelist, group: Files, name: "Registry hives in memory"}
+- {id: hashdump, plugin: windows.registry.hashdump, group: Passwords, name: "Local password hashes"}
+- {id: lsadump, plugin: windows.registry.lsadump, group: Passwords, name: "LSA secrets"}
+- {id: cachedump, plugin: windows.registry.cachedump, group: Passwords, name: "Cached domain logons"}

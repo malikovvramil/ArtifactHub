@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, mhr, query, toolmgr, virustotal, web};
+use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, memory, mhr, query, toolmgr, virustotal, web};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -87,6 +87,33 @@ async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Ve
         *viewer.lock().map_err(|_| "restart the app")? = Viewer::default();
         let report = |m: &str| drop(handle.emit("progress", m));
         engine::run(case, &PathBuf::from(evidence), Some(&tools), &report)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+fn memory_plugins() -> Answer<Vec<memory::Plugin>> {
+    memory::plugins().map_err(|e| e.to_string())
+}
+
+/// The memory image and pagefile of the open case; empty when there are none.
+#[tauri::command]
+async fn case_memory(app: State<'_, App>) -> Answer<(String, String)> {
+    with_case(app, |case| {
+        let value = |key: &str| case.db.query_row("SELECT value FROM info WHERE key = ?", [key], |r| r.get::<_, String>(0)).unwrap_or_default();
+        Ok((value("memory"), value("memory_pagefile")))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagefile: String, plugins: Vec<String>, offline: bool) -> Answer<()> {
+    with_case(app, move |case| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        let (image, pagefile) = (PathBuf::from(image), (!pagefile.is_empty()).then(|| PathBuf::from(pagefile)));
+        let options = memory::Options { image: &image, pagefile: pagefile.as_deref(), offline };
+        memory::run(case, &options, &plugins, &report)?;
         Ok(())
     })
     .await
@@ -334,7 +361,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
+            default_case_folder, open_case, scan, run, memory_plugins, case_memory, memory_run, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
             vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,

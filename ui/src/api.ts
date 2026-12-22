@@ -4,6 +4,7 @@ export { open as pick } from "@tauri-apps/plugin-dialog";
 
 export type Page = { columns: string[]; rows: (string | null)[][]; total: number; time_columns: string[]; hidden: number };
 export type Found = { id: string; name: string; count: number; optional: boolean };
+export type MemoryPlugin = { id: string; name: string; group: string; quick: boolean };
 export type Condition = { column: string; op: string; value: string };
 export type Group = { any: boolean; items: Rule[] };
 export type Rule = Condition | Group;
@@ -87,6 +88,11 @@ export const api = {
   openCase: (folder: string) => invoke<string>("open_case", { folder }),
   scan: (evidence: string) => invoke<Found[]>("scan", { evidence }),
   run: (evidence: string, tools: string[]) => invoke<void>("run", { evidence, tools }),
+  memoryPlugins: () => invoke<MemoryPlugin[]>("memory_plugins"),
+  // Image and pagefile the open case was given; empty when it has none.
+  caseMemory: () => invoke<[string, string]>("case_memory"),
+  memoryRun: (image: string, pagefile: string, plugins: string[], offline: boolean) =>
+    invoke<void>("memory_run", { image, pagefile, plugins, offline }),
   page: (name: string, filter: Filter, offset: number, limit: number) =>
     invoke<Page>("page", { name, filter: clean(filter), offset, limit }),
   facets: (name: string, column: string, filter: Filter) =>

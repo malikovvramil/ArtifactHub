@@ -68,7 +68,7 @@ export function App() {
     setViewing(undefined); // The file viewer would cover the decoder.
     show("Decode");
   };
-  const loaded = () => {
+  const loaded = (next: Tab = "Overview") => {
     forgetViews();
     localStorage.setItem("caseFolder", folder);
     setOpened((n) => n + 1);
@@ -76,8 +76,8 @@ export function App() {
     setRequest(undefined);
     setTarget(undefined);
     setPast([]);
-    setVisited(new Set<Tab>(["Case", "Overview"]));
-    setTab("Overview");
+    setVisited(new Set<Tab>(["Case", next]));
+    setTab(next);
   };
 
   useEffect(() => {

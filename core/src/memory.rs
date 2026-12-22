@@ -1,0 +1,349 @@
+//! Memory images, read by Volatility 3 run as a separate program. Its tables all start with
+//! "mem_", so a disk run and a memory run of one case leave each other alone.
+use crate::case::{check_location, Case};
+use crate::defs::{load_all, Event, Output, Tool};
+use crate::engine::{parallel, record, utc_text, workers, Progress};
+use crate::ingest::{self, columns, quote, tool_tables};
+use crate::toolmgr;
+use anyhow::{anyhow, bail, Context, Result};
+use duckdb::params;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const PLUGINS: &str = include_str!("../memory.yaml");
+/// vol.exe of the official 2.28.2 release. It is not signed, so the file itself is pinned.
+const VOL_SHA256: &str = "c8d6e74cbb68326c8f42f2bd6d01643e5963e4c19d715f10a7a5ee6e41b421d4";
+const TIMEOUT: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub plugin: String,
+    #[serde(default)]
+    pub quick: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub events: Vec<Event>,
+}
+
+impl Plugin {
+    fn table(&self) -> String {
+        format!("mem_{}", self.id)
+    }
+
+    /// The same shape as a disk tool, which is what loading and the timeline work with.
+    fn tool(&self) -> Tool {
+        Tool {
+            id: self.table(),
+            name: format!("Memory: {}", self.id),
+            exe: "vol.exe".into(),
+            wave: 1,
+            select: Vec::new(),
+            also: Vec::new(),
+            mode: "memory".into(),
+            args: Vec::new(),
+            outputs: vec![Output { pattern: format!("^{}\\.csv$", self.id), table: self.table(), events: self.events.clone() }],
+            only_listed: true,
+            optional: true,
+        }
+    }
+}
+
+pub fn plugins() -> Result<Vec<Plugin>> {
+    Ok(serde_yaml_ng::from_str(PLUGINS)?)
+}
+
+/// Every plugin as a tool, for building the timeline.
+pub fn tools() -> Result<Vec<Tool>> {
+    Ok(plugins()?.iter().map(Plugin::tool).collect())
+}
+
+pub struct Options<'a> {
+    pub image: &'a Path,
+    pub pagefile: Option<&'a Path>,
+    /// Do not fetch Windows symbols from Microsoft; use only those already here.
+    pub offline: bool,
+}
+
+struct Setup {
+    exe: PathBuf,
+    sha256: String,
+    /// Everything that comes before the plugin name.
+    args: Vec<String>,
+}
+
+fn file_url(path: &Path) -> Result<String> {
+    let text = std::path::absolute(path)?.to_string_lossy().replace('\\', "/");
+    Ok(format!("file:///{}", text.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F")))
+}
+
+fn setup(options: &Options) -> Result<Setup> {
+    let home = toolmgr::home().join("tools").join("volatility3");
+    let exe = home.join("bin").join("vol.exe");
+    if !exe.is_file() {
+        bail!("Volatility 3 is not installed: {} is missing", exe.display());
+    }
+    let sha256 = toolmgr::sha256(&exe)?;
+    if sha256 != VOL_SHA256 {
+        bail!("{} is not the file of the official 2.28.2 release, so it is not run", exe.display());
+    }
+    let (symbols, cache) = (home.join("symbols"), home.join("cache"));
+    std::fs::create_dir_all(&symbols)?;
+    std::fs::create_dir_all(&cache)?;
+    let mut args = vec!["-q".into()];
+    if options.offline {
+        args.push("--offline".into());
+    }
+    // Takes any number of values, so another option has to follow it.
+    if let Some(pagefile) = options.pagefile {
+        args.extend(["--single-swap-locations".into(), file_url(pagefile)?]);
+    }
+    args.extend([
+        "-r".into(), "csv".into(),
+        "-s".into(), symbols.to_string_lossy().into_owned(),
+        "--cache-path".into(), cache.to_string_lossy().into_owned(),
+        "-f".into(), std::path::absolute(options.image)?.to_string_lossy().into_owned(),
+    ]);
+    Ok(Setup { exe, sha256, args })
+}
+
+struct Done {
+    plugin: Plugin,
+    command: String,
+    out: PathBuf,
+    started: String,
+    outcome: Result<i32>,
+    seconds: f32,
+}
+
+/// One plugin: its table goes to <out>/<id>.csv, everything it says to <out>/tool.log.
+fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
+    if out.exists() {
+        std::fs::remove_dir_all(out)?;
+    }
+    std::fs::create_dir_all(out)?;
+    let csv = out.join(format!("{}.csv", plugin.id));
+    let mut child = toolmgr::hidden(
+        Command::new(&setup.exe).args(&setup.args).arg("-o").arg(out).arg(&plugin.plugin).args(&plugin.args),
+    )
+    .current_dir(out)
+    .stdin(Stdio::null())
+    .stdout(std::fs::File::create(&csv)?)
+    .stderr(std::fs::File::create(out.join("tool.log"))?)
+    .spawn()
+    .context("Volatility could not be started")?;
+    let started = Instant::now();
+    let code = loop {
+        if let Some(exit) = child.try_wait()? {
+            break exit.code().unwrap_or(-1);
+        }
+        if started.elapsed() > TIMEOUT {
+            child.kill()?;
+            child.wait()?;
+            break -2;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The table has to start with its header line.
+    let text = std::fs::read(&csv)?;
+    match text.iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(0) => {}
+        Some(first) => std::fs::write(&csv, &text[first..])?,
+        None => std::fs::remove_file(&csv)?,
+    }
+    Ok(code)
+}
+
+fn run_plugin(setup: &Setup, folder: &Path, plugin: Plugin) -> Done {
+    let out = folder.join("output").join(plugin.table());
+    let command = format!("{} {} {} {}", setup.exe.display(), setup.args.join(" "), plugin.plugin, plugin.args.join(" "));
+    let started = utc_text(SystemTime::now());
+    let clock = Instant::now();
+    let outcome = launch(setup, &out, &plugin);
+    Done { plugin, command, out, started, outcome, seconds: clock.elapsed().as_secs_f32() }
+}
+
+fn drop_table(case: &Case, table: &str) -> Result<()> {
+    case.db.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote(table)))?;
+    case.db.execute("DELETE FROM outputs WHERE job_id IN (SELECT id FROM jobs WHERE tool = ?)", params![table])?;
+    case.db.execute("DELETE FROM jobs WHERE tool = ?", params![table])?;
+    Ok(())
+}
+
+/// Volatility writes "N/A" for no value and ends times with " UTC", which is not read as a time.
+fn tidy(case: &Case, table: &str) -> Result<()> {
+    let target = quote(table);
+    let known = columns(case, table)?;
+    for column in &known {
+        let c = quote(column);
+        case.db.execute_batch(&format!(
+            r"UPDATE {target} SET {c} = CASE WHEN {c} IN ('N/A', '-') THEN NULL
+                ELSE regexp_replace({c}, '^(\d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?) UTC$', '\1') END
+              WHERE {c} IN ('N/A', '-') OR ends_with({c}, ' UTC')"
+        ))?;
+        // Its CSV writes every backslash twice.
+        case.db.execute_batch(&format!(r"UPDATE {target} SET {c} = replace({c}, '\\', '\') WHERE contains({c}, '\\')"))?;
+    }
+    // Hundreds of open UDP ports would bury the timeline, so only TCP gets a time for it.
+    if table == "mem_netscan" && ["Proto", "Created"].iter().all(|c| known.iter().any(|k| k == c)) {
+        case.db.execute_batch(
+            "ALTER TABLE mem_netscan ADD COLUMN ConnectionTime VARCHAR;
+             UPDATE mem_netscan SET ConnectionTime = Created WHERE starts_with(Proto, 'TCP')",
+        )?;
+    }
+    // The tree is shown by indenting the names.
+    if table == "mem_pstree" && ["TreeDepth", "ImageFileName"].iter().all(|c| known.iter().any(|k| k == c)) {
+        case.db.execute_batch(
+            "UPDATE mem_pstree SET ImageFileName = concat(repeat('· ', coalesce(try_cast(TreeDepth AS INTEGER), 0)), ImageFileName)",
+        )?;
+    }
+    for column in ["User", "TreeDepth"] {
+        if known.iter().any(|c| c == column) && known.len() > 1 {
+            case.db.execute_batch(&format!("ALTER TABLE {target} DROP COLUMN {}", quote(column)))?;
+        }
+    }
+    Ok(())
+}
+
+fn store(case: &Case, done: Done, sha256: &str, progress: Progress) -> Result<bool> {
+    let tool = done.plugin.tool();
+    let csv = done.out.join(format!("{}.csv", done.plugin.id));
+    let (status, code) = match &done.outcome {
+        Ok(0) if !csv.is_file() => ("no output", Some(0)),
+        Ok(0) => ("ok", Some(0)),
+        Ok(code) => ("failed", Some(*code)),
+        Err(error) => {
+            progress(&format!("{}: failed: {error}", tool.name));
+            ("failed", None)
+        }
+    };
+    drop_table(case, &tool.id)?;
+    let log = done.out.join("tool.log");
+    let job = record(case, &tool, sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
+    let ok = status != "failed";
+    if ok && csv.is_file() {
+        let loaded = ingest::load_csv(case, &job, &tool, &csv, None).and_then(|()| tidy(case, &tool.id));
+        if let Err(error) = loaded {
+            progress(&format!("{}: could not load its table: {error}", tool.name));
+            case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;
+        }
+    }
+    Ok(ok)
+}
+
+/// The last thing Volatility said, which is where it explains a failure.
+fn complaint(out: &Path) -> String {
+    let text = std::fs::read(out.join("tool.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines[lines.len().saturating_sub(6)..].join(" ")
+}
+
+/// Run the chosen plugins on a memory image. Tables of plugins not chosen are kept.
+pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) -> Result<()> {
+    let total = Instant::now();
+    if !options.image.is_file() {
+        bail!("choose the memory image file");
+    }
+    check_location(&case.folder, options.image)?;
+    if options.pagefile.is_some_and(|p| !p.is_file()) {
+        bail!("the pagefile was not found");
+    }
+    let setup = setup(options)?;
+    let all = plugins()?;
+    if let Some(unknown) = only.iter().find(|id| !all.iter().any(|p| &p.id == *id)) {
+        bail!("unknown plugin: {unknown}");
+    }
+    // What was read from another image must not stay beside the new results.
+    // The same file typed with other slashes is still the same image.
+    let same = |path: &Path| std::path::absolute(path).map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let image = std::path::absolute(options.image)?.to_string_lossy().into_owned();
+    let previous: Option<String> = case.db.query_row("SELECT value FROM info WHERE key = 'memory'", [], |r| r.get(0)).ok();
+    if previous.is_some_and(|p| same(Path::new(&p)) != same(options.image)) {
+        for table in tool_tables(case)?.iter().filter(|t| t.starts_with("mem_")) {
+            drop_table(case, table)?;
+        }
+    }
+    // The first plugin runs alone: it shows the image can be read and fetches the symbols once.
+    let first = all.iter().find(|p| p.id == "info").context("no info plugin")?.clone();
+    progress(&format!(
+        "Reading the memory image{}",
+        if options.offline { "" } else { " (Windows symbols are downloaded from Microsoft the first time)" }
+    ));
+    let done = run_plugin(&setup, &case.folder, first);
+    if !matches!(done.outcome, Ok(0)) {
+        let why = done.outcome.as_ref().err().map(|e| e.to_string()).unwrap_or_else(|| complaint(&done.out));
+        return Err(anyhow!("this could not be read as a Windows memory image. {why}"));
+    }
+    case.set("memory", &image)?;
+    case.set("memory_pagefile", &options.pagefile.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
+    store(case, done, &setup.sha256, progress)?;
+
+    let rest: Vec<Plugin> = all.into_iter().filter(|p| p.id != "info" && only.contains(&p.id)).collect();
+    let count = rest.len();
+    let mut finished = 0;
+    let folder = case.folder.clone();
+    parallel(
+        rest,
+        workers(3),
+        |plugin| run_plugin(&setup, &folder, plugin),
+        // Each table is loaded as soon as its plugin ends.
+        |done: Done| {
+            finished += 1;
+            let (name, seconds, out) = (done.plugin.id.clone(), done.seconds, done.out.clone());
+            if store(case, done, &setup.sha256, progress)? {
+                progress(&format!("Memory: {name} finished in {seconds:.1} s ({finished}/{count})"));
+            } else {
+                progress(&format!("Memory: {name} failed ({finished}/{count}): {}", complaint(&out)));
+            }
+            Ok(())
+        },
+    )?;
+    progress("Building timeline");
+    let mut every = load_all()?;
+    every.extend(tools()?);
+    ingest::build_events(case, &every)?;
+    progress(&format!("Memory analysed in {:.1} s", total.elapsed().as_secs_f32()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_tidied_and_reaches_the_timeline() {
+        let dir = std::env::temp_dir().join(format!("ah-memory-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        let all = plugins().unwrap();
+        let ids: std::collections::HashSet<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), all.len(), "plugin ids are unique");
+        case.db.execute_batch(
+            "CREATE TABLE mem_pslist(PID VARCHAR, PPID VARCHAR, ImageFileName VARCHAR, CreateTime VARCHAR, ExitTime VARCHAR, \"User\" VARCHAR, Path VARCHAR);
+             INSERT INTO mem_pslist VALUES ('4', '0', 'System', '2020-09-19 01:22:38.000000 UTC', 'N/A', NULL, 'C:\\\\Windows\\\\a.exe');",
+        ).unwrap();
+        tidy(&case, "mem_pslist").unwrap();
+        ingest::build_events(&case, &tools().unwrap()).unwrap();
+        let event: String = case.db.query_row(
+            "SELECT concat(CAST(ts_utc AS VARCHAR), ' | ', event_type, ' | ', description) FROM events", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(event, "2020-09-19 01:22:38 | Process started (memory) | System PID 4, parent 0");
+        assert_eq!(columns(&case, "mem_pslist").unwrap().len(), 6);
+        let path: String = case.db.query_row("SELECT Path FROM mem_pslist", [], |r| r.get(0)).unwrap();
+        assert_eq!(path, r"C:\Windows\a.exe");
+        case.db.execute_batch(
+            "CREATE TABLE mem_netscan(Proto VARCHAR, Created VARCHAR);
+             INSERT INTO mem_netscan VALUES ('UDPv4', '2020-09-19 01:22:38.000000 UTC'), ('TCPv4', '2020-09-19 01:22:39.000000 UTC');",
+        ).unwrap();
+        tidy(&case, "mem_netscan").unwrap();
+        ingest::build_events(&case, &tools().unwrap()).unwrap();
+        let sockets: i64 = case.db.query_row("SELECT count(*) FROM events WHERE artifact = 'Memory: netscan'", [], |r| r.get(0)).unwrap();
+        assert_eq!(sockets, 1);
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

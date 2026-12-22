@@ -167,6 +167,23 @@ const QUESTIONS: Question[] = [
       { title: "Store apps", source: "recmd_registry_windowsapp", sort: "InstallTime", columns: ["DisplayName", "KeyName", "InstallTime"] },
     ],
   },
+  {
+    title: "Memory",
+    note: "From the RAM image, as it was at the moment of capture. Times are UTC.",
+    cards: [
+      { title: "Capture", source: "mem_info", columns: ["Variable", "Value"],
+        where: [is("Variable", "is one of", "SystemTime|NtProductType|NtSystemRoot|Major/Minor|KeNumberProcessors")] },
+      { title: "Process tree", source: "mem_pstree", columns: ["ImageFileName", "PID", "PPID", "CreateTime", "ExitTime", "Cmd"] },
+      { title: "Network connections", source: "mem_netscan", sort: "Created",
+        columns: ["Owner", "PID", "Proto", "LocalAddr", "LocalPort", "ForeignAddr", "ForeignPort", "State", "Created"],
+        where: [is("State", "is not empty"), is("State", "is not", "LISTENING")] },
+      { title: "Suspicious memory regions", source: "mem_malfind", columns: ["Process", "PID", "Start VPN", "Protection", "Notes", "Hexdump"] },
+      { title: "Services outside System32", source: "mem_svcscan", columns: ["Name", "State", "Start", "Binary", "Binary (Registry)", "Dll"],
+        where: [is("Binary (Registry)", "is not empty"), is("Binary (Registry)", "does not contain", "system32")] },
+      { title: "Run keys", source: "mem_run_keys" },
+      { title: "Console screen contents", source: "mem_consoles" },
+    ],
+  },
 ];
 
 const ROWS = 12;

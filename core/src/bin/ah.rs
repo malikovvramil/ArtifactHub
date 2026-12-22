@@ -6,7 +6,7 @@
 use artifacthub_core::evidence::{safe_relpath, Source};
 use artifacthub_core::files::{self, Viewer};
 use artifacthub_core::hive::Hive;
-use artifacthub_core::{case::Case, correlate, engine, query};
+use artifacthub_core::{case::Case, correlate, engine, query, memory};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
@@ -61,6 +61,22 @@ fn extract(evidence: &str, pattern: &str, out: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run Volatility on a memory image: the quick set, or the plugins named.
+fn memory_run(image: &str, folder: &str, rest: &[&str]) -> anyhow::Result<()> {
+    let pagefile = rest.iter().find_map(|a| a.strip_prefix("pagefile=")).map(PathBuf::from);
+    let mut only: Vec<String> = rest.iter().filter(|a| !a.starts_with("pagefile=")).map(|a| a.to_string()).collect();
+    if only.is_empty() {
+        only = memory::plugins()?.into_iter().filter(|p| p.quick).map(|p| p.id).collect();
+    }
+    let case = Case::open(&PathBuf::from(folder))?;
+    let options = memory::Options { image: &PathBuf::from(image), pagefile: pagefile.as_deref(), offline: false };
+    memory::run(&case, &options, &only, &|m| println!("{m}"))?;
+    for (table, rows) in query::tables(&case)? {
+        println!("{table}: {rows}");
+    }
+    Ok(())
+}
+
 /// What the app's file viewer would show for one evidence file.
 fn view(folder: &str, path: &str, words: Option<&str>) -> anyhow::Result<()> {
     let case = existing(folder)?;
@@ -99,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         ["view", folder, path] => return view(folder, path, None),
         ["view", folder, path, words] => return view(folder, path, Some(words)),
         ["extract", evidence, pattern, out] => return extract(evidence, pattern, out),
+        ["memory", image, folder, rest @ ..] => return memory_run(image, folder, rest),
         ["trace", ..] | [] | [_] => anyhow::bail!(USAGE),
         _ => {}
     }
