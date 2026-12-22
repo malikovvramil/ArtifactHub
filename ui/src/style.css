@@ -66,6 +66,7 @@ th .head { border: 0; background: none; padding: 0 2px; font-weight: 600; }
 .facets .row { align-items: center; justify-content: space-between; }
 .facets input[type="password"] { background: var(--bg); color: inherit; border: 1px solid var(--line); border-radius: 4px; padding: 6px; }
 .facets p { overflow-wrap: anywhere; }
+.facets section { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 6px; }
 .facets textarea { min-height: 220px; resize: vertical; background: var(--bg); color: inherit; border: 1px solid var(--line); border-radius: 4px; padding: 6px; font-family: Consolas, monospace; }
 .facets .value { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-color: transparent; }
 .menu { position: fixed; display: flex; flex-direction: column; min-width: 210px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px; z-index: 10; }

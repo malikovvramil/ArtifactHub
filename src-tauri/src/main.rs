@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, case::Case, correlate, docs, engine, hidden, hive, query, toolmgr, virustotal};
+use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, mhr, query, toolmgr, virustotal, web};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -94,17 +94,17 @@ async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Ve
 
 #[tauri::command]
 fn vt_has_key() -> bool {
-    virustotal::has_key()
+    web::has_key(virustotal::KEY)
 }
 
 #[tauri::command]
 fn vt_set_key(key: String) -> Answer<()> {
-    virustotal::save_key(&key).map_err(|e| e.to_string())
+    web::save_key(virustotal::KEY, &key).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn vt_forget_key() -> Answer<()> {
-    virustotal::forget_key().map_err(|e| e.to_string())
+    web::forget_key(virustotal::KEY).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -126,9 +126,39 @@ async fn vt_check(app: State<'_, App>, sha256: String) -> Answer<virustotal::Rep
 
 #[tauri::command]
 async fn vt_file(app: State<'_, App>, path: String) -> Answer<(String, virustotal::Report)> {
-    let sha256 = with_file(app.clone(), path, |_, file| Ok(virustotal::sha256(&file.local)?)).await?;
+    let sha256 = with_file(app.clone(), path, |_, file| Ok(web::sha256(&file.local)?)).await?;
     let report = vt_check(app, sha256.clone()).await?;
     Ok((sha256, report))
+}
+
+#[tauri::command]
+fn mb_has_key() -> bool {
+    web::has_key(bazaar::KEY)
+}
+
+#[tauri::command]
+fn mb_set_key(key: String) -> Answer<()> {
+    web::save_key(bazaar::KEY, &key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mb_forget_key() -> Answer<()> {
+    web::forget_key(bazaar::KEY).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mb_file(app: State<'_, App>, path: String) -> Answer<(String, bazaar::Report)> {
+    let sha256 = with_file(app, path, |_, file| Ok(web::sha256(&file.local)?)).await?;
+    let asked = sha256.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || bazaar::lookup(&asked).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok((sha256, report))
+}
+
+#[tauri::command]
+async fn mhr_file(app: State<'_, App>, path: String) -> Answer<(String, Option<mhr::Seen>)> {
+    with_file(app, path, |_, file| Ok(mhr::file(&file.local)?)).await
 }
 
 #[tauri::command]
@@ -307,7 +337,8 @@ fn main() {
             default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
-            vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file
+            vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,
+            mb_has_key, mb_set_key, mb_forget_key, mb_file, mhr_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

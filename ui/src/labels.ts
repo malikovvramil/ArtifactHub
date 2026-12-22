@@ -19,6 +19,8 @@ const NAMES: Record<string, string> = {
   file_hashes: "Signatures and known hashes",
   online_hashes: "Online hash lookup (CIRCL)",
   virustotal: "VirusTotal",
+  mhr_hashes: "Malware Hash Registry (Team Cymru)",
+  bazaar_hashes: "MalwareBazaar",
   registry_log_changes: "Registry: changed by transaction logs",
   skype_messages: "Skype messages",
   skype_contacts: "Skype contacts",

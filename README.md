@@ -29,11 +29,18 @@ databases (`.db`) or text lists of SHA-1 / SHA-256 values (`.txt`, `.csv`).
 program, and nothing else, to [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/),
 whose data is licensed CC-BY.
 
-VirusTotal is separate and needs your own API key, entered in the app (the
-"VirusTotal" button on the Files and signature tables). The key is kept encrypted
-for your Windows account in `vt.key`, which Git ignores. Only SHA-256 values are
-sent, never files. The batch asks about programs without a valid signature, at the
-free key's pace of four a minute; right-click any file to ask about it alone. A
-free key may not be used for business work.
+Right-click any file and choose "Check online" for one file. The services are
+ticked in that panel; only VirusTotal is on at first. Only hashes are sent, never
+files.
+
+| Service | Key | All programs | Terms |
+|---|---|---|---|
+| VirusTotal | yours | "Online checks" button: unsigned ones, four a minute | free key: not for business work |
+| MalwareBazaar (abuse.ch) | yours, free | tick it in the Case tab | not-for-profit |
+| Team Cymru Malware Hash Registry | none | tick it in the Case tab | non-commercial; query is not encrypted |
+
+Keys are kept encrypted for your Windows account in `vt.key` and `mb.key`, which
+Git ignores. A file a service detects or lists is never hidden as known-good
+once that result is in the case.
 
 A listed hash means the file is known, not that it is safe.

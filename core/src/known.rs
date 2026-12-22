@@ -48,7 +48,7 @@ fn subject(columns: &[String]) -> Option<String> {
 /// `rules` are the examiner's own lines: a folder or full path, or "name:file.exe".
 pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], values: &mut Vec<String>) -> Result<Option<String>> {
     // A shortcut to a system program says what the user did, and its arguments can say more.
-    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table.starts_with("lecmd") || table.starts_with("jlecmd") {
+    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table == "mhr_hashes" || table == "bazaar_hashes" || table.starts_with("lecmd") || table.starts_with("jlecmd") {
         return Ok(None);
     }
     let Some(subject) = subject(columns) else { return Ok(None) };
@@ -116,29 +116,26 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
             ));
         }
     }
-    // Nor is a file left out that the online lookup also found among malware samples.
-    if tool_tables(case)?.iter().any(|t| t == "online_hashes") {
-        let found = columns_of(case, "online_hashes")?;
-        if found.iter().any(|c| c == "path") && found.iter().any(|c| c == "in_malware_collection") {
-            let odd = "coalesce(in_malware_collection, '') <> ''";
+    // Nor is a file left out that an online check found among malware samples or saw detected.
+    let flags = [
+        ("online_hashes", "in_malware_collection", "coalesce(in_malware_collection, '') <> ''"),
+        ("virustotal", "result", "result = 'detected'"),
+        ("mhr_hashes", "result", "result = 'detected'"),
+        ("bazaar_hashes", "result", "result = 'listed'"),
+    ];
+    let tables = tool_tables(case)?;
+    for (flagged, column, odd) in flags {
+        if !tables.iter().any(|t| t == flagged) {
+            continue;
+        }
+        let found = columns_of(case, flagged)?;
+        if found.iter().any(|c| c == "path") && found.iter().any(|c| c == column) {
+            hide.push(format!("{} NOT IN (SELECT {} FROM {flagged} WHERE {odd})", profile_key(&subject), profile_key(&text("path"))));
             hide.push(format!(
-                "{} NOT IN (SELECT {} FROM online_hashes WHERE {odd})",
-                profile_key(&subject), profile_key(&text("path"))
-            ));
-            hide.push(format!(
-                "(contains({raw}, '/') OR {raw} NOT IN (SELECT regexp_extract({}, '[^/]*$') FROM online_hashes WHERE {odd}))",
+                "(contains({raw}, '/') OR {raw} NOT IN (SELECT regexp_extract({}, '[^/]*$') FROM {flagged} WHERE {odd}))",
                 plain(&text("path"))
             ));
         }
-    }
-    // The same for anything an engine detects.
-    if tool_tables(case)?.iter().any(|t| t == "virustotal") {
-        let odd = "result = 'detected'";
-        hide.push(format!("{} NOT IN (SELECT {} FROM virustotal WHERE {odd})", profile_key(&subject), profile_key(&text("path"))));
-        hide.push(format!(
-            "(contains({raw}, '/') OR {raw} NOT IN (SELECT regexp_extract({}, '[^/]*$') FROM virustotal WHERE {odd}))",
-            plain(&text("path"))
-        ));
     }
     Ok(Some(format!("NOT coalesce({}, false)", hide.join(" AND "))))
 }

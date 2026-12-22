@@ -1,20 +1,14 @@
 //! VirusTotal, only when the examiner asks. One SHA-256 per request and nothing else; files are
 //! never uploaded. The examiner's own key is kept encrypted for their Windows account.
 use crate::case::Case;
-use crate::toolmgr;
+use crate::{toolmgr, web};
 use anyhow::{bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
 /// A free key allows four requests a minute.
 const GAP: Duration = Duration::from_millis(15_500);
@@ -28,10 +22,10 @@ pub struct Report {
     pub name: String,
     /// When VirusTotal last scanned it, in seconds since 1970.
     pub scanned: i64,
-}
-
-fn key_file() -> PathBuf {
-    toolmgr::home().join("vt.key")
+    /// What the engines together call it, for example "trojan.emotet". Often empty.
+    pub threat: String,
+    /// The engines that detect it, each as "Engine: what it calls it".
+    pub found: Vec<String>,
 }
 
 fn cache_file() -> PathBuf {
@@ -42,60 +36,10 @@ fn is_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Encrypt or decrypt with the Windows account's own key (DPAPI).
-fn protect(data: &[u8], open: bool) -> Result<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
-    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    // SAFETY: the input outlives the call; the output is copied and then freed as documented.
-    unsafe {
-        let done = if open {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        } else {
-            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        };
-        if done == 0 {
-            bail!("Windows could not {} the key", if open { "read" } else { "protect" });
-        }
-        let copy = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        Ok(copy)
-    }
-}
-
-pub fn has_key() -> bool {
-    key_file().is_file()
-}
-
-pub fn save_key(key: &str) -> Result<()> {
-    let key = key.trim();
-    if !is_hex(key) {
-        bail!("a VirusTotal key is 64 letters and digits");
-    }
-    std::fs::write(key_file(), protect(key.as_bytes(), false)?)?;
-    Ok(())
-}
-
-pub fn forget_key() -> Result<()> {
-    if has_key() {
-        std::fs::remove_file(key_file())?;
-    }
-    Ok(())
-}
-
-fn key() -> Result<String> {
-    let sealed = std::fs::read(key_file()).context("enter your VirusTotal key first")?;
-    Ok(String::from_utf8(protect(&sealed, true)?)?)
-}
+pub const KEY: &str = "vt";
 
 fn cache() -> HashMap<String, Report> {
     std::fs::read(cache_file()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
-}
-
-/// The SHA-256 of a file on disk.
-pub fn sha256(file: &std::path::Path) -> Result<String> {
-    let mut hash = Sha256::new();
-    std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Ask about one hash. Waits as long as the free limit needs; known answers are not asked again.
@@ -110,7 +54,7 @@ pub fn lookup(sha256: &str) -> Result<Report> {
     if let Some(found) = cache().remove(&hash) {
         return Ok(found);
     }
-    let key = key()?;
+    let key = web::key(KEY)?;
     if let Some(wait) = last.and_then(|t| GAP.checked_sub(t.elapsed())) {
         std::thread::sleep(wait);
     }
@@ -127,30 +71,13 @@ pub fn lookup(sha256: &str) -> Result<Report> {
     Ok(report)
 }
 
-/// The key goes to curl on standard input: a command line can be read by other programs.
 fn ask(hash: &str, key: &str) -> Result<(u16, String)> {
-    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    let mut command = Command::new(windows.join("System32").join("curl.exe"));
-    command.args(["--silent", "--show-error", "--proto", "=https", "--max-time", "30", "--write-out", "\n%{http_code}", "--config", "-"]);
-    let mut child = toolmgr::hidden(&mut command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("curl could not be started")?;
     let config = format!("url = \"https://www.virustotal.com/api/v3/files/{hash}\"\nheader = \"x-apikey: {key}\"\n");
-    child.stdin.take().context("no input pipe")?.write_all(config.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!("VirusTotal could not be reached: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (body, status) = text.rsplit_once('\n').context("no status in the answer")?;
-    Ok((status.trim().parse()?, body.to_string()))
+    web::curl(&config).context("VirusTotal could not be reached")
 }
 
 fn read(status: u16, body: &str) -> Result<Report> {
-    let empty = Report { result: "unknown".into(), detections: 0, engines: 0, name: String::new(), scanned: 0 };
+    let empty = Report { result: "unknown".into(), detections: 0, engines: 0, name: String::new(), scanned: 0, threat: String::new(), found: Vec::new() };
     match status {
         200 => {}
         404 => return Ok(empty),
@@ -175,7 +102,21 @@ fn read(status: u16, body: &str) -> Result<Report> {
         engines,
         name: file["meaningful_name"].as_str().unwrap_or("").to_string(),
         scanned: file["last_analysis_date"].as_i64().unwrap_or(0),
+        threat: file["popular_threat_classification"]["suggested_threat_label"].as_str().unwrap_or("").to_string(),
+        found: named(&file["last_analysis_results"]),
     })
+}
+
+fn named(results: &serde_json::Value) -> Vec<String> {
+    let Some(engines) = results.as_object() else { return Vec::new() };
+    engines
+        .iter()
+        .filter(|(_, r)| matches!(r["category"].as_str(), Some("malicious" | "suspicious")))
+        .map(|(engine, r)| {
+            let name = r["result"].as_str().unwrap_or("detected");
+            format!("{engine}: {}", name.chars().take(120).collect::<String>())
+        })
+        .collect()
 }
 
 fn has_table(case: &Case, name: &str) -> Result<bool> {
@@ -202,17 +143,22 @@ pub fn record(case: &Case, sha256: &str, report: &Report) -> Result<()> {
     if !has_table(case, "file_hashes")? {
         return Ok(());
     }
+    // A table from before the engine names were kept is started again.
+    if has_table(case, "virustotal")? && case.db.prepare("SELECT threat FROM virustotal").is_err() {
+        case.db.execute_batch("DROP TABLE virustotal")?;
+    }
     case.db.execute_batch(
         "CREATE TABLE IF NOT EXISTS virustotal(path VARCHAR, result VARCHAR, detections VARCHAR, engines VARCHAR, \
-         name VARCHAR, last_analysis VARCHAR, sha256 VARCHAR)",
+         threat VARCHAR, detected_by VARCHAR, name VARCHAR, last_analysis VARCHAR, sha256 VARCHAR)",
     )?;
     case.db.execute("DELETE FROM virustotal WHERE upper(sha256) = upper(?)", params![sha256])?;
     let scanned = (report.scanned > 0).then_some(report.scanned);
     case.db.execute(
-        "INSERT INTO virustotal SELECT path, ?, ?, ?, ?, \
+        "INSERT INTO virustotal SELECT path, ?, ?, ?, ?, ?, ?, \
          coalesce(strftime(make_timestamp(CAST(? AS BIGINT) * 1000000), '%Y-%m-%d %H:%M:%S'), ''), sha256 \
          FROM file_hashes WHERE upper(sha256) = upper(?)",
-        params![report.result, report.detections.to_string(), report.engines.to_string(), report.name, scanned, sha256],
+        params![report.result, report.detections.to_string(), report.engines.to_string(), report.threat,
+            report.found.join("; "), report.name, scanned, sha256],
     )?;
     Ok(())
 }
@@ -224,15 +170,20 @@ mod tests {
     #[test]
     fn answers_are_read_and_the_key_is_sealed() {
         let body = r#"{"data":{"attributes":{"meaningful_name":"a.exe","last_analysis_date":1700000000,
-            "last_analysis_stats":{"malicious":3,"suspicious":1,"undetected":60,"harmless":0}}}}"#;
+            "last_analysis_stats":{"malicious":3,"suspicious":1,"undetected":60,"harmless":0},
+            "popular_threat_classification":{"suggested_threat_label":"trojan.x"},
+            "last_analysis_results":{"B":{"category":"malicious","result":"Trojan.X"},"A":{"category":"suspicious","result":null},
+            "C":{"category":"undetected","result":null}}}}}"#;
         let found = read(200, body).unwrap();
         assert_eq!((found.result.as_str(), found.detections, found.engines), ("detected", 4, 64));
+        assert_eq!((found.threat.as_str(), found.found.clone()), ("trojan.x", vec!["A: detected".to_string(), "B: Trojan.X".to_string()]));
         assert_eq!(read(200, "{}").unwrap().result, "unknown");
         assert_eq!(read(404, "").unwrap().result, "unknown");
         assert!(read(429, "").is_err() && read(401, "").is_err());
-        let sealed = protect(b"secret", false).unwrap();
+        let sealed = web::protect(b"secret", false).unwrap();
         assert!(!sealed.windows(6).any(|w| w == b"secret"));
-        assert_eq!(protect(&sealed, true).unwrap(), b"secret");
+        assert_eq!(web::protect(&sealed, true).unwrap(), b"secret");
+        assert!(web::save_key("test", "short").is_err() && web::save_key("test", "abc\"\nurl = x").is_err());
 
         let dir = std::env::temp_dir().join(format!("ah-vt-{}", std::process::id()));
         let case = Case::open(&dir).unwrap();

@@ -1,0 +1,13 @@
+# Not a program, and off unless ticked: sends the SHA-256 of each program to abuse.ch with your key.
+# Not-for-profit use, https://abuse.ch/terms-of-use/
+id: hashes_bazaar
+name: "MalwareBazaar: sends hashes to abuse.ch (needs your key)"
+exe: ""
+wave: 3
+mode: hashes_bazaar
+optional: true
+select: ['(?i)\.(exe|dll|sys|msi|ocx|cpl|scr|efi)$']
+args: []
+outputs:
+  - match: 'bazaar\.csv$'
+    table: bazaar_hashes

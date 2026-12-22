@@ -4,6 +4,7 @@ ui/dist/
 tools/
 hashsets/
 vt.key
+mb.key
 vt_cache.json
 cases/
 __pycache__/

@@ -2,7 +2,7 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{content, hashes, hidden, ingest, native, online, toolmgr};
+use crate::{bazaar, content, hashes, hidden, ingest, mhr, native, online, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
@@ -112,7 +112,12 @@ struct Finished<'a> {
 }
 
 fn built_in(tool: &Tool) -> bool {
-    matches!(tool.mode.as_str(), "native" | "content" | "hidden" | "hashes" | "hashes_online")
+    tool.mode == "native" || reads_evidence(&tool.mode)
+}
+
+/// Built-in passes that read straight from the evidence, so nothing is copied for them.
+fn reads_evidence(mode: &str) -> bool {
+    matches!(mode, "content" | "hidden" | "hashes" | "hashes_online" | "hashes_mhr" | "hashes_bazaar")
 }
 
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
@@ -155,7 +160,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             std::fs::remove_dir_all(&root)?;
         }
         // Reads straight from the evidence, so nothing is copied for it.
-        if matches!(tool.mode.as_str(), "content" | "hidden" | "hashes" | "hashes_online") {
+        if reads_evidence(&tool.mode) {
             launches.push(Launch { tool, info, root, target: PathBuf::new(), number: 1, user: None, file: None });
             continue;
         }
@@ -224,6 +229,8 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             "hidden" => find_hidden(case_folder_of(&launch), launch, &source, &items),
             "hashes" => check_hashes(case_folder_of(&launch), launch, &source, &items),
             "hashes_online" => ask_online(case_folder_of(&launch), launch, &source, &items),
+            "hashes_mhr" => ask_mhr(case_folder_of(&launch), launch, &source, &items),
+            "hashes_bazaar" => ask_bazaar(case_folder_of(&launch), launch, &source, &items),
             "native" => run_parser(case_folder_of(&launch), launch),
             _ => run_tool(case_folder_of(&launch), launch),
         },
@@ -406,6 +413,28 @@ fn ask_online<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, ite
         let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
         let done = online::check(source, &chosen, out)?;
         let mut said = format!("{} programs, {} hashes sent, {} listed by CIRCL", done.files, done.hashes, done.listed);
+        if done.unanswered > 0 {
+            said.push_str(&format!("\n{} hashes got no answer: {}", done.unanswered, done.problem.unwrap_or_default()));
+        }
+        Ok(said)
+    })
+}
+
+fn ask_mhr<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "online hash lookup at hash.cymru.com".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = mhr::check(source, &chosen, out)?;
+        Ok(format!("{} programs, {} hashes sent, {} detected by some antivirus engine", done.files, done.hashes, done.detected))
+    })
+}
+
+fn ask_bazaar<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "online hash lookup at mb-api.abuse.ch".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = bazaar::check(source, &chosen, out)?;
+        let mut said = format!("{} programs, {} hashes sent, {} listed by MalwareBazaar", done.files, done.hashes, done.listed);
         if done.unanswered > 0 {
             said.push_str(&format!("\n{} hashes got no answer: {}", done.unanswered, done.problem.unwrap_or_default()));
         }

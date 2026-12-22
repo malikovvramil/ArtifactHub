@@ -45,7 +45,9 @@ export type Archive = { format: string; entries: ArchiveEntry[]; encrypted: bool
 
 export type Finding = { severity: "high" | "medium" | "low"; reason: string; kind: string; offset: number | null; length: number; preview: string };
 
-export type VtReport = { result: "detected" | "not detected" | "unknown"; detections: number; engines: number; name: string; scanned: number };
+export type VtReport = { result: "detected" | "not detected" | "unknown"; detections: number; engines: number; name: string; scanned: number; threat: string; found: string[] };
+export type MbReport = { result: "listed" | "not listed"; family: string; name: string; first_seen: string; tags: string };
+export type Seen = { percent: number; when: number };
 
 export const api = {
   vtHasKey: () => invoke<boolean>("vt_has_key"),
@@ -55,6 +57,12 @@ export const api = {
   vtPending: () => invoke<[string, string][]>("vt_pending"),
   vtCheck: (sha256: string) => invoke<VtReport>("vt_check", { sha256 }),
   vtFile: (path: string) => invoke<[string, VtReport]>("vt_file", { path }),
+  mbHasKey: () => invoke<boolean>("mb_has_key"),
+  mbSetKey: (key: string) => invoke<void>("mb_set_key", { key }),
+  mbForgetKey: () => invoke<void>("mb_forget_key"),
+  mbFile: (path: string) => invoke<[string, MbReport]>("mb_file", { path }),
+  // null: Team Cymru has no data for the file.
+  mhrFile: (path: string) => invoke<[string, Seen | null]>("mhr_file", { path }),
   fileInspect: (path: string) => invoke<Finding[]>("file_inspect", { path }),
   fileCarve: (path: string, offset: number) => invoke<string>("file_carve", { path, offset }),
   // null: not a document format whose text can be read.

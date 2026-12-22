@@ -7,7 +7,7 @@ import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
 import { addKnown, knownRules, setKnown, useKnown } from "./known";
 import { useVt } from "./vt";
-import { VirusTotal } from "./VirusTotal";
+import { Online } from "./Online";
 
 const SIZES = [100, 200, 500, 1000, 5000];
 
@@ -67,8 +67,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const time = useTime();
   const known = useKnown();
   // These are always shown whole (see known.rs), so nothing offers to hide in them.
-  const judged = !/^(hidden_content$|file_hashes$|online_hashes$|virustotal$|lecmd|jlecmd)/.test(source);
-  const [vt, setVt] = useState<{ file?: string }>();
+  const judged = !/^(hidden_content$|file_hashes$|online_hashes$|virustotal$|mhr_hashes$|bazaar_hashes$|lecmd|jlecmd)/.test(source);
+  const [online, setOnline] = useState<{ file?: string }>();
   const answered = useVt().done;
   // New answers change what this table holds.
   const fed = source === "virustotal" ? answered : 0;
@@ -137,7 +137,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         setChoosing(false);
         setListed(undefined);
         setSelected(undefined);
-        setVt(undefined);
+        setOnline(undefined);
       } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         root.current.querySelector<HTMLInputElement>(".search")?.focus();
@@ -202,8 +202,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           <button aria-expanded={choosing} onClick={() => setChoosing(!choosing)}>Columns</button>
           <button disabled={!total} onClick={exportAll}>Export CSV</button>
           {toolbar}
-          {/^(files|file_hashes|virustotal)$/.test(source) && (
-            <button aria-expanded={!!vt} onClick={() => setVt(vt ? undefined : {})}>VirusTotal</button>
+          {/^(files|file_hashes|online_hashes|virustotal|mhr_hashes|bazaar_hashes)$/.test(source) && (
+            <button aria-expanded={!!online} onClick={() => setOnline(online ? undefined : {})}>Online checks</button>
           )}
           {judged && <>
           <label className="check" title="Leaves out Windows' own component folders and the paths you listed. Nothing is deleted.">
@@ -293,7 +293,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             ))}
           </div>
         )}
-        {vt && <VirusTotal key={vt.file ?? ""} file={vt.file} onClose={() => setVt(undefined)} />}
+        {online && <Online key={online.file ?? ""} file={online.file} onClose={() => setOnline(undefined)} />}
         {listed !== undefined && (
           <div className="facets">
             <div className="row">
@@ -353,8 +353,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       {menu && (
         <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 390)) }}>
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
-          <button disabled={!menu.file} title="Sends the file's SHA-256 only" onClick={() => menu.file && setVt({ file: menu.file })}>
-            Check on VirusTotal
+          <button disabled={!menu.file} title="Sends the file's hash only" onClick={() => menu.file && setOnline({ file: menu.file })}>
+            Check online
           </button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
