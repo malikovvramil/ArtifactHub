@@ -171,9 +171,12 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             let result = source.extract(item, &dest);
             (item.path.clone(), dest, result)
         },
-        |(path, dest, result)| {
+        |(path, mut dest, result)| {
             let (sha, md5_ok, error) = match result {
-                Ok(x) => (Some(x.sha256), x.md5_ok, None),
+                Ok(x) => {
+                    dest = x.path;
+                    (Some(x.sha256), x.md5_ok, None)
+                }
                 Err(e) => (None, None, Some(e.to_string())),
             };
             rows.append_row(params![path, dest.to_string_lossy(), sha, md5_ok, error])?;

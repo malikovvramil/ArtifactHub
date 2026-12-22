@@ -130,13 +130,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_copy_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("ah-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.lnk");
+        std::fs::write(&dest, "data").unwrap();
+        assert!(create_copy(&dest, 0).unwrap().is_none());
+        let (_, other) = create_copy(&dest, 3).unwrap().unwrap();
+        assert_eq!(other, dir.join("_2").join("a.lnk"));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "data");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn times_round_trip() {
         let text = "2020-04-15 04:12:30".to_string();
         assert_eq!(unix_time(Ok(parse_time(Some(&text)).unwrap())), Some(text));
     }
 }
 
+/// Create a copy without ever writing over another one. Images list 8.3 short names
+/// ("STARTT~1.LNK") beside the long ones, and Windows opens both as the same file, so an
+/// empty twin would wipe the real artifact.
+fn create_copy(dest: &Path, size: u64) -> io::Result<Option<(std::fs::File, PathBuf)>> {
+    let taken = match std::fs::File::create_new(dest) {
+        Ok(file) => return Ok(Some((file, dest.to_path_buf()))),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => e,
+        Err(e) => return Err(e),
+    };
+    // Nothing to keep from an empty twin; one with content goes into a folder of its own.
+    if size == 0 {
+        return Ok(None);
+    }
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else { return Err(taken) };
+    for n in 2..100 {
+        let folder = parent.join(format!("_{n}"));
+        std::fs::create_dir_all(&folder)?;
+        match std::fs::File::create_new(folder.join(name)) {
+            Ok(file) => return Ok(Some((file, folder.join(name)))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken)
+}
+
 pub struct Extracted {
+    /// Where the copy was written.
+    pub path: PathBuf,
     pub sha256: String,
     /// Compared with the hash stored in the image; None when there is none.
     pub md5_ok: Option<bool>,
@@ -202,7 +243,10 @@ impl Source {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = io::BufWriter::new(std::fs::File::create(dest)?);
+        let Some((file, path)) = create_copy(dest, item.size)? else {
+            return Ok(Extracted { path: dest.to_path_buf(), sha256: format!("{:x}", Sha256::digest([])), md5_ok: None });
+        };
+        let file = io::BufWriter::new(file);
         let mut out = Hashing { inner: file, md5: Md5::new(), sha256: Sha256::new() };
         match self {
             Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut out)?,
@@ -214,6 +258,7 @@ impl Source {
         restore_times(out.inner.get_ref(), item)?;
         let md5 = format!("{:x}", out.md5.finalize());
         Ok(Extracted {
+            path,
             sha256: format!("{:x}", out.sha256.finalize()),
             md5_ok: item.md5.as_ref().map(|expected| expected.eq_ignore_ascii_case(&md5)),
         })
