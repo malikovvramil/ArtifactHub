@@ -84,6 +84,10 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             continue;
         };
         let root = case.folder.join("extracted").join(&tool.id);
+        // Tools may modify their copies (ESE logs, registry replay), so always start clean.
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
         progress(&format!("{}: extracting artifacts", tool.name));
         for item in items.iter().filter(|i| matches(&wanted, &i.path)) {
             extract(case, &source, item, &root.join(safe_relpath(&item.path)), &mut done)?;

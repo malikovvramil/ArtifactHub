@@ -14,6 +14,8 @@ pub struct Filter {
     pub from: String,
     pub to: String,
     pub tagged: bool,
+    /// The screen shows newest first; the report reads in time order.
+    pub oldest_first: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,8 +74,9 @@ pub fn timeline(case: &Case, f: &Filter, offset: i64, limit: i64) -> Result<Page
         .iter()
         .map(|n| if matches!(*n, "tag" | "note") { format!("t.{n}") } else { format!("e.{n}") })
         .collect();
+    let order = if f.oldest_first { "ORDER BY e.ts_utc, e.id" } else { "ORDER BY e.ts_utc DESC, e.id DESC" };
     select(case, "events e LEFT JOIN tags t ON t.event_id = e.id", &names, &exprs, &filter_sql(&clauses),
-           "ORDER BY e.ts_utc, e.id", &values, offset, limit)
+           order, &values, offset, limit)
 }
 
 /// The original CSV row behind an event.
@@ -138,7 +141,7 @@ fn csv_cell(text: &str) -> String {
 
 /// Write report.html and findings.csv for the tagged events.
 pub fn report(case: &Case) -> Result<std::path::PathBuf> {
-    let findings = timeline(case, &Filter { tagged: true, ..Filter::default() }, 0, 100_000)?;
+    let findings = timeline(case, &Filter { tagged: true, oldest_first: true, ..Filter::default() }, 0, 100_000)?;
     let jobs = table(case, "jobs", "", 0, 1000)?;
     let dir = case.folder.join("report");
     std::fs::create_dir_all(&dir)?;

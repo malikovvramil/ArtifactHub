@@ -81,6 +81,10 @@ pub fn relativise_sources(case: &Case) -> Result<()> {
     let prefix = format!("{}{}extracted{}", case.folder.display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
     for table in tool_tables(case)? {
         for column in columns(case, &table)? {
+            // Reading the extracted copy updates its access time, so that value is not evidence.
+            if column == "SourceAccessed" {
+                case.db.execute_batch(&format!("UPDATE {} SET {} = NULL", quote(&table), quote(&column)))?;
+            }
             if ["SourceFile", "SourceFilename", "SourceName", "HivePath"].contains(&column.as_str()) {
                 let (t, c) = (quote(&table), quote(&column));
                 // Drop "<case>\extracted\<tool id>\".

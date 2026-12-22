@@ -4,7 +4,7 @@ export { open as pick } from "@tauri-apps/plugin-dialog";
 
 export type Page = { columns: string[]; rows: (string | null)[][]; total: number };
 export type Found = { id: string; name: string; count: number };
-export type Filter = { text: string; artifact: string; from: string; to: string; tagged: boolean };
+export type Filter = { text: string; artifact: string; from: string; to: string; tagged: boolean; oldest_first?: boolean };
 
 export const api = {
   defaultCaseFolder: () => invoke<string>("default_case_folder"),
