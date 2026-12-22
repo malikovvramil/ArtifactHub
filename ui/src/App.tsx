@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { CaseScreen } from "./Case";
 import { Search } from "./Search";
+import { Overview } from "./Overview";
+import type { Filter } from "./api";
 import { Tables } from "./Tables";
 import { Timeline } from "./Timeline";
 
-const TABS = ["Case", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
+const TABS = ["Case", "Overview", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
 type Tab = (typeof TABS)[number];
 
 export function App() {
@@ -16,17 +18,17 @@ export function App() {
   const [error, setError] = useState("");
   const [gui, setGui] = useState<string[]>([]);
   // A search result opens its view with the words already filled in.
-  const [jump, setJump] = useState<{ source: string; text: string }>();
+  const [jump, setJump] = useState<{ source: string; initial: Partial<Filter> }>();
   const go = (t: Tab) => {
     setJump(undefined);
     setError("");
     setTab(t);
   };
-  const openHit = (source: string, text: string) => {
-    setJump({ source, text });
+  const open = (source: string, initial: Partial<Filter>) => {
+    setJump({ source, initial });
     setTab(source === "events" ? "Timeline" : source === "files" ? "Files" : "Artifacts");
   };
-  const initial = jump && { text: jump.text };
+  const initial = jump?.initial;
 
   useEffect(() => void api.defaultCaseFolder().then(setFolder), []);
   useEffect(() => {
@@ -61,8 +63,9 @@ export function App() {
       </div>
       {/* Kept mounted so the results stay while you look at one of them. */}
       {opened && (
-        <div hidden={tab !== "Search"} className="fill"><Search active={tab === "Search"} onOpen={openHit} onError={setError} /></div>
+        <div hidden={tab !== "Search"} className="fill"><Search active={tab === "Search"} onOpen={(source, text) => open(source, { text })} onError={setError} /></div>
       )}
+      {tab === "Overview" && <Overview onOpen={open} onError={setError} />}
       {tab === "Timeline" && <Timeline initial={initial} onError={setError} />}
       {tab === "Artifacts" && <Tables open={jump?.source} initial={initial} onError={setError} />}
       {tab === "Files" && <Tables key="files" fixed="files" initial={initial} onError={setError} />}
