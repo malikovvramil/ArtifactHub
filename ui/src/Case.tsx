@@ -55,7 +55,7 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
     });
 
   const browse = async (directory: boolean) => {
-    const path = await pick({ directory, filters: directory ? undefined : [{ name: "AD1 image", extensions: ["ad1"] }] });
+    const path = await pick({ directory, defaultPath: evidence || undefined, filters: directory ? undefined : [{ name: "AD1 image", extensions: ["ad1"] }] });
     if (typeof path === "string") setEvidence(path);
   };
 
@@ -66,7 +66,7 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
         <div className="row">
           <input value={folder} onChange={(e) => setFolder(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && folder && !busy && openExisting()} />
-          <button onClick={() => pick({ directory: true }).then((p) => typeof p === "string" && setFolder(p))}>Browse…</button>
+          <button onClick={() => pick({ directory: true, defaultPath: folder || undefined }).then((p) => typeof p === "string" && setFolder(p))}>Browse…</button>
           <button className="primary" disabled={busy || !folder} onClick={openExisting}>Open</button>
         </div>
       </label>

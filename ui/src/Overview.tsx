@@ -198,7 +198,7 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
         <span className="note" title={card.source}>{label(card.source)}</span>
       </div>
       {unique.length === 0 ? <p className="note">Nothing found.</p> : (
-        <table>
+        <div className="wide"><table>
           <thead><tr>{at.map(([c]) => <th key={c}>{c}</th>)}</tr></thead>
           <tbody>
             {unique.slice(0, ROWS).map((row, r) => (
@@ -207,7 +207,7 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </div>
   );

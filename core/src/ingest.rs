@@ -174,6 +174,8 @@ pub fn attribute_users(case: &Case) -> Result<()> {
             case.db.execute_batch(&format!("ALTER TABLE {t} DROP COLUMN \"User\""))?;
         }
     }
+    // Otherwise it is listed among the artifacts.
+    case.db.execute_batch("DROP TABLE profiles")?;
     Ok(())
 }
 
@@ -231,7 +233,8 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
                 let description = template(&event.description, &known, &mut values);
                 values.push(output.table.clone());
                 let sql = format!(
-                    "INSERT INTO events SELECT nextval('event_id'), ts, {kind}, ?, {user}, {path}, {description}, ?, rid \
+                    "INSERT INTO events SELECT nextval('event_id'), ts, {kind}, ?, {user}, {path}, \
+                     coalesce(nullif(regexp_replace({description}, '^\\s+$', ''), ''), {path}, ''), ?, rid \
                      FROM (SELECT rowid AS rid, try_cast({time} AS TIMESTAMP) AS ts, * FROM {table}) \
                      WHERE ts IS NOT NULL AND ts > TIMESTAMP '1980-01-01'",
                     user = match known.iter().any(|c| c == "User") {

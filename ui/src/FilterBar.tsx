@@ -97,6 +97,13 @@ export function FilterBar({ source, columns, filter, onChange }: Props) {
   const [naming, setNaming] = useState(false);
   const used = filter.rule.items.length > 0 || filter.text !== "" || filter.from !== "" || filter.to !== "";
   const add = (rule: Rule) => onChange({ ...filter, rule: { ...filter.rule, items: [...filter.rule.items, rule] } });
+  // The saved filter now on screen, if any.
+  const shown = Object.keys(saved).find((n) => JSON.stringify({ ...EMPTY, ...saved[n] }) === JSON.stringify(filter));
+  const forget = (gone: string) => {
+    const next = Object.fromEntries(Object.entries(saved).filter(([n]) => n !== gone));
+    localStorage.setItem(key, JSON.stringify(next));
+    setSaved(next);
+  };
   const save = () => {
     const next = { ...saved, [name]: filter };
     localStorage.setItem(key, JSON.stringify(next));
@@ -121,6 +128,7 @@ export function FilterBar({ source, columns, filter, onChange }: Props) {
             {Object.keys(saved).map((n) => <option key={n}>{n}</option>)}
           </select>
         )}
+        {shown && <button onClick={() => forget(shown)}>Delete “{shown}”</button>}
         {/* Always there, so nothing moves while typing. */}
         <button aria-expanded={naming} disabled={!used} onClick={() => setNaming(!naming)}>Save filter</button>
       </div>
