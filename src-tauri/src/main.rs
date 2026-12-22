@@ -87,13 +87,18 @@ async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Ve
 }
 
 #[tauri::command]
-async fn timeline(app: State<'_, App>, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
-    with_case(app, move |case| Ok(query::timeline(case, &filter, offset, limit.clamp(1, 1000))?)).await
+async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
+    with_case(app, move |case| Ok(query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 1000))?)).await
 }
 
 #[tauri::command]
-async fn artifacts(app: State<'_, App>) -> Answer<Vec<String>> {
-    with_case(app, |case| Ok(query::artifacts(case)?)).await
+async fn facets(app: State<'_, App>, name: String, column: String, filter: query::Filter) -> Answer<Vec<(String, i64)>> {
+    with_case(app, move |case| Ok(query::facets(case, &name, &column, &filter)?)).await
+}
+
+#[tauri::command]
+async fn search(app: State<'_, App>, text: String) -> Answer<Vec<(String, i64)>> {
+    with_case(app, move |case| Ok(query::search(case, &text)?)).await
 }
 
 #[tauri::command]
@@ -109,11 +114,6 @@ async fn set_tag(app: State<'_, App>, event: i64, tag: String, note: String) -> 
 #[tauri::command]
 async fn tables(app: State<'_, App>) -> Answer<Vec<(String, i64)>> {
     with_case(app, |case| Ok(query::tables(case)?)).await
-}
-
-#[tauri::command]
-async fn table(app: State<'_, App>, name: String, text: String, offset: i64, limit: i64) -> Answer<query::Page> {
-    with_case(app, move |case| Ok(query::table(case, &name, &text, offset, limit.clamp(1, 1000))?)).await
 }
 
 #[tauri::command]
@@ -149,8 +149,8 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, timeline, artifacts, raw_row, set_tag,
-            tables, table, report, gui_tools, open_tool
+            default_case_folder, open_case, scan, run, page, facets, search, raw_row, set_tag,
+            tables, report, gui_tools, open_tool
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

@@ -6,10 +6,11 @@ use crate::{ingest, toolmgr};
 use anyhow::Result;
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -54,7 +55,56 @@ pub fn inventory(items: &[Item]) -> Result<Vec<(Tool, usize)>> {
         .collect()
 }
 
+/// Workers for extraction and for running tools side by side.
+fn workers(limit: usize) -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get()).min(limit)
+}
+
+/// Run `work` over `jobs` on a few threads; results come back on the calling thread,
+/// which is the only one that touches the database and the progress callback.
+fn parallel<J: Send, R: Send>(
+    jobs: Vec<J>,
+    threads: usize,
+    work: impl Fn(J) -> R + Sync,
+    mut done: impl FnMut(R) -> Result<()>,
+) -> Result<()> {
+    let queue = Mutex::new(jobs.into_iter());
+    let (send, receive) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (send, queue, work) = (send.clone(), &queue, &work);
+            scope.spawn(move || loop {
+                let Some(job) = queue.lock().expect("queue lock").next() else { break };
+                if send.send(work(job)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(send);
+        receive.into_iter().try_for_each(&mut done)
+    })
+}
+
+struct Launch<'a> {
+    tool: &'a Tool,
+    info: &'a toolmgr::Status,
+    root: PathBuf,
+    target: PathBuf,
+    number: usize,
+}
+
+struct Finished<'a> {
+    tool: &'a Tool,
+    sha256: String,
+    command: String,
+    out: PathBuf,
+    started: String,
+    outcome: Result<i32>,
+    seconds: f32,
+}
+
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
+    let total = Instant::now();
     let tools: Vec<Tool> = load_all()?
         .into_iter()
         .filter(|t| only.is_none_or(|ids| ids.contains(&t.id)))
@@ -68,7 +118,10 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     for table in ingest::tool_tables(case)? {
         case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(&table)))?;
     }
-    let mut done = HashMap::new();
+
+    let mut copies: Vec<(&Item, PathBuf)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut launches = Vec::new();
     for tool in &tools {
         let select = patterns(&tool.select)?;
         let wanted = patterns(&[tool.select.clone(), tool.also.clone()].concat())?;
@@ -79,61 +132,102 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         }
         let Some(info) = status.get(&tool.exe).filter(|s| s.signed) else {
             let why = if status.contains_key(&tool.exe) { "signature check failed" } else { "not found" };
-            record(case, tool, "", "", why, None, "")?;
+            record(case, tool, "", "", why, None, &utc_now(case)?, "")?;
             progress(&format!("{}: {why}, skipped", tool.name));
             continue;
         };
-        let root = case.folder.join("extracted").join(&tool.id);
         // Tools may modify their copies (ESE logs, registry replay), so always start clean.
+        let root = case.folder.join("extracted").join(&tool.id);
         if root.exists() {
             std::fs::remove_dir_all(&root)?;
         }
-        progress(&format!("{}: extracting artifacts", tool.name));
         for item in items.iter().filter(|i| matches(&wanted, &i.path)) {
-            extract(case, &source, item, &root.join(safe_relpath(&item.path)), &mut done)?;
+            let dest = root.join(safe_relpath(&item.path));
+            if seen.insert(dest.clone()) {
+                copies.push((item, dest));
+            }
         }
         let targets: Vec<PathBuf> = if tool.mode == "dir" {
             vec![root.clone()]
         } else {
             selected.iter().map(|i| root.join(safe_relpath(&i.path))).collect()
         };
-        for (number, target) in targets.iter().enumerate() {
-            progress(&format!("{}: running ({}/{})", tool.name, number + 1, targets.len()));
-            // One failed tool never stops the run.
-            if let Err(error) = run_one(case, tool, info, &root, target, number + 1, progress) {
-                progress(&format!("{}: failed: {error}", tool.name));
-            }
+        for (number, target) in targets.into_iter().enumerate() {
+            launches.push(Launch { tool, info, root: root.clone(), target, number: number + 1 });
         }
     }
+
+    let step = Instant::now();
+    progress(&format!("Extracting {} artifacts", copies.len()));
+    // Failures (quarantine by antivirus, corrupt chunk) are recorded, not fatal.
+    let mut rows = case.db.appender("extracted")?;
+    parallel(
+        copies,
+        workers(8),
+        |(item, dest)| {
+            let result = source.extract(item, &dest);
+            (item.path.clone(), dest, result)
+        },
+        |(path, dest, result)| {
+            let (sha, md5_ok, error) = match result {
+                Ok(x) => (Some(x.sha256), x.md5_ok, None),
+                Err(e) => (None, None, Some(e.to_string())),
+            };
+            rows.append_row(params![path, dest.to_string_lossy(), sha, md5_ok, error])?;
+            Ok(())
+        },
+    )?;
+    rows.flush()?;
+    drop(rows);
+    progress(&format!("Extracted in {:.1} s", step.elapsed().as_secs_f32()));
+
+    // The slow ones start first so they do not end up running alone at the end.
+    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "evtxecmd" | "srumecmd" | "recmd"));
+    let step = Instant::now();
+    let mut finished = Vec::new();
+    let count = launches.len();
+    parallel(
+        launches,
+        workers(4),
+        |launch| run_tool(case_folder_of(&launch), launch),
+        |result: Finished| {
+            progress(&format!(
+                "{} finished in {:.1} s ({}/{count})",
+                result.tool.name, result.seconds, finished.len() + 1
+            ));
+            finished.push(result);
+            Ok(())
+        },
+    )?;
+    progress(&format!("Tools ran in {:.1} s", step.elapsed().as_secs_f32()));
+
+    let step = Instant::now();
+    progress("Loading results");
+    finished.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
+    for result in finished {
+        store(case, result, progress)?;
+    }
+    progress(&format!("Loaded in {:.1} s", step.elapsed().as_secs_f32()));
+    let step = Instant::now();
     progress("Building timeline");
     ingest::relativise_sources(case)?;
     ingest::build_events(case, &load_all()?)?;
-    progress("Done");
+    progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
+    progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(())
 }
 
-fn extract(case: &Case, source: &Source, item: &Item, dest: &Path, done: &mut HashMap<PathBuf, ()>) -> Result<()> {
-    if done.insert(dest.to_path_buf(), ()).is_some() {
-        return Ok(());
-    }
-    // Failures (quarantine by antivirus, corrupt chunk) are recorded, not fatal.
-    let (sha, md5_ok, error) = match source.extract(item, dest) {
-        Ok(x) => (Some(x.sha256), x.md5_ok, None),
-        Err(e) => (None, None, Some(e.to_string())),
-    };
-    case.db.execute(
-        "INSERT INTO extracted VALUES (?, ?, ?, ?, ?)",
-        params![item.path, dest.to_string_lossy(), sha, md5_ok, error],
-    )?;
-    Ok(())
+fn utc_now(case: &Case) -> Result<String> {
+    Ok(case.db.query_row("SELECT CAST(now() AT TIME ZONE 'UTC' AS VARCHAR)", [], |r| r.get(0))?)
 }
 
-fn record(case: &Case, tool: &Tool, sha: &str, command: &str, status: &str, code: Option<i32>, log: &str) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn record(case: &Case, tool: &Tool, sha: &str, command: &str, status: &str, code: Option<i32>, started: &str, log: &str) -> Result<String> {
     let count: i64 = case.db.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))?;
     let id = format!("{}-{}", tool.id, count + 1);
     case.db.execute(
-        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, now()::TIMESTAMP, now()::TIMESTAMP, ?)",
-        params![id, tool.id, sha, command, status, code, log],
+        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![id, tool.id, sha, command, status, code, started, utc_now(case)?, log],
     )?;
     Ok(id)
 }
@@ -149,43 +243,76 @@ fn csv_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn run_one(case: &Case, tool: &Tool, info: &toolmgr::Status, root: &Path, target: &Path, number: usize, progress: Progress) -> Result<()> {
-    let out = case.folder.join("output").join(&tool.id).join(number.to_string());
-    if out.exists() {
-        std::fs::remove_dir_all(&out)?;
-    }
-    std::fs::create_dir_all(&out)?;
+/// <case>/extracted/<tool> -> <case>
+fn case_folder_of(launch: &Launch) -> PathBuf {
+    launch.root.ancestors().nth(2).map(Path::to_path_buf).unwrap_or_default()
+}
+
+fn utc_text(time: SystemTime) -> String {
+    crate::evidence::unix_time(Ok(time)).unwrap_or_default()
+}
+
+fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
+    let Launch { tool, info, root, target, number } = launch;
+    let out = case_folder.join("output").join(&tool.id).join(number.to_string());
     let tooldir = info.path.parent().unwrap_or(Path::new("."));
-    let values = [("{input}", target), ("{out}", &out), ("{root}", root), ("{tooldir}", tooldir)];
+    let values = [("{input}", &target), ("{out}", &out), ("{root}", &root)];
     let args: Vec<String> = tool
         .args
         .iter()
-        .map(|a| values.iter().fold(a.clone(), |a, (key, value)| a.replace(key, &value.to_string_lossy())))
+        .map(|a| {
+            let a = a.replace("{tooldir}", &tooldir.to_string_lossy());
+            values.iter().fold(a, |a, (key, value)| a.replace(key, &value.to_string_lossy()))
+        })
         .collect();
-    let log = out.join("tool.log");
-    let handle = std::fs::File::create(&log)?;
-    let mut child = toolmgr::hidden(Command::new(&info.path).args(&args))
-        .current_dir(&out)
+    let command = format!("{} {}", info.path.display(), args.join(" "));
+    let started = utc_text(SystemTime::now());
+    let clock = Instant::now();
+    let outcome = execute(&info.path, &args, &out);
+    Finished { tool, sha256: info.sha256.clone(), command, out, started, outcome, seconds: clock.elapsed().as_secs_f32() }
+}
+
+fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
+    if out.exists() {
+        std::fs::remove_dir_all(out)?;
+    }
+    std::fs::create_dir_all(out)?;
+    let handle = std::fs::File::create(out.join("tool.log"))?;
+    let mut child = toolmgr::hidden(Command::new(exe).args(args))
+        .current_dir(out)
         .stdin(Stdio::null())
         .stdout(handle.try_clone()?)
         .stderr(handle)
         .spawn()?;
     let started = Instant::now();
-    let code = loop {
+    loop {
         if let Some(exit) = child.try_wait()? {
-            break exit.code().unwrap_or(-1);
+            return Ok(exit.code().unwrap_or(-1));
         }
         if started.elapsed() > TIMEOUT {
             child.kill()?;
             child.wait()?;
-            break -2;
+            return Ok(-2);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One failed tool never stops the run.
+fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
+    let tool = done.tool;
+    let csvs = csv_files(&done.out);
+    let (status, code) = match &done.outcome {
+        Ok(0) if csvs.is_empty() => ("no output", Some(0)),
+        Ok(0) => ("ok", Some(0)),
+        Ok(code) => ("failed", Some(*code)),
+        Err(error) => {
+            progress(&format!("{}: failed: {error}", tool.name));
+            ("failed", None)
+        }
     };
-    let csvs = csv_files(&out);
-    let status = if code != 0 { "failed" } else if csvs.is_empty() { "no output" } else { "ok" };
-    let command = format!("{} {}", info.path.display(), args.join(" "));
-    let job = record(case, tool, &info.sha256, &command, status, Some(code), &log.to_string_lossy())?;
+    let log = done.out.join("tool.log");
+    let job = record(case, tool, &done.sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
     for csv in csvs {
         if let Err(error) = ingest::load_csv(case, &job, tool, &csv) {
             let name = csv.file_name().unwrap_or_default().to_string_lossy();

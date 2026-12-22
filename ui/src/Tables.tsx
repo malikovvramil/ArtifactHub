@@ -1,16 +1,12 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
-import { Grid, PAGE, Pager, usePage } from "./Grid";
+import { api, type Filter } from "./api";
+import { DataView } from "./DataView";
 
-export function Tables({ fixed, onError }: { fixed?: string; onError: (s: string) => void }) {
+type Props = { fixed?: string; open?: string; initial?: Partial<Filter>; onError: (s: string) => void };
+
+export function Tables({ fixed, open, initial, onError }: Props) {
   const [list, setList] = useState<[string, number][]>([]);
-  const [name, setName] = useState(fixed ?? "");
-  const [text, setText] = useState("");
-  const { data, offset, setOffset } = usePage(
-    (o) => (name ? api.table(name, text, o, PAGE) : Promise.resolve({ columns: [], rows: [], total: 0 })),
-    [name, text],
-    onError,
-  );
+  const [name, setName] = useState(fixed ?? open ?? "");
 
   useEffect(() => {
     if (!fixed) api.tables().then(setList, (e) => onError(String(e)));
@@ -27,13 +23,7 @@ export function Tables({ fixed, onError }: { fixed?: string; onError: (s: string
           ))}
         </nav>
       )}
-      <div className="main">
-        <div className="toolbar">
-          <input placeholder="Search words" aria-label="Search" value={text} onChange={(e) => setText(e.target.value)} />
-        </div>
-        {name && data ? <Grid columns={data.columns} rows={data.rows} /> : <p className="note">Choose a table.</p>}
-        {name && data && <Pager offset={offset} total={data.total} onChange={setOffset} />}
-      </div>
+      {name ? <DataView key={name} source={name} initial={initial} onError={onError} /> : <p className="note">Choose a table.</p>}
     </section>
   );
 }

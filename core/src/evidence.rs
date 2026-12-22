@@ -59,7 +59,7 @@ fn ad1_time(value: Option<&String>) -> Option<String> {
     Some(format!("{}-{}-{} {}:{}:{}", &v[0..4], &v[4..6], &v[6..8], &v[9..11], &v[11..13], &v[13..]))
 }
 
-fn unix_time(time: io::Result<SystemTime>) -> Option<String> {
+pub(crate) fn unix_time(time: io::Result<SystemTime>) -> Option<String> {
     let secs = time.ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let (days, rest) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Civil date from day count (Howard Hinnant's algorithm).

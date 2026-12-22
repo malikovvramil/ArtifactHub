@@ -13,7 +13,7 @@ fn main() -> anyhow::Result<()> {
     for (table, rows) in query::tables(&case)? {
         println!("{table}: {rows}");
     }
-    let total = query::timeline(&case, &query::Filter::default(), 0, 1)?.total;
+    let total = query::page(&case, "events", &query::Filter::default(), 0, 1)?.total;
     println!("timeline events: {total}");
     Ok(())
 }

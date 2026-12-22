@@ -23,7 +23,7 @@ pub fn columns(case: &Case, table: &str) -> Result<Vec<String>> {
 pub fn tool_tables(case: &Case) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
         "SELECT table_name FROM information_schema.tables WHERE table_name NOT IN \
-         ('info','files','extracted','jobs','outputs','events','tags') ORDER BY 1",
+         ('info','files','extracted','jobs','outputs','events','tags','kept_tags') ORDER BY 1",
     )?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -73,6 +73,18 @@ pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path) -> Result<()> {
         rows as i64
     };
     case.db.execute("INSERT INTO outputs VALUES (?, ?, ?, ?, ?)", params![job, path, sha256(csv)?, table, rows])?;
+    Ok(())
+}
+
+/// Put remembered tags back; ones whose event is gone stay in kept_tags.
+fn restore_tags(case: &Case) -> Result<()> {
+    const SAME: &str = "e.ts_utc = k.ts_utc AND e.event_type = k.event_type AND e.artifact = k.artifact \
+        AND e.path IS NOT DISTINCT FROM k.path AND e.description IS NOT DISTINCT FROM k.description";
+    case.db.execute_batch(&format!(
+        "INSERT OR REPLACE INTO tags SELECT min(e.id), k.tag, k.note, k.created_at FROM kept_tags k JOIN events e ON {SAME}
+           GROUP BY k.tag, k.note, k.created_at, k.ts_utc, k.event_type, k.artifact, k.path, k.description;
+         DELETE FROM kept_tags k WHERE EXISTS (SELECT 1 FROM events e WHERE {SAME});"
+    ))?;
     Ok(())
 }
 
@@ -128,7 +140,16 @@ fn template(text: &str, known: &[String], values: &mut Vec<String>) -> String {
 }
 
 pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
-    case.db.execute_batch("DELETE FROM events; DELETE FROM tags; CREATE OR REPLACE SEQUENCE event_id;")?;
+    // Event ids change on every run, so remember tags by what the event says.
+    // If a run is interrupted, tags stay in kept_tags and are restored by the next one.
+    case.db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS kept_tags(ts_utc TIMESTAMP, event_type VARCHAR, artifact VARCHAR, path VARCHAR,
+           description VARCHAR, tag VARCHAR, note VARCHAR, created_at TIMESTAMP);
+         INSERT INTO kept_tags SELECT e.ts_utc, e.event_type, e.artifact, e.path, e.description, t.tag, t.note, t.created_at
+           FROM tags t JOIN events e ON e.id = t.event_id;
+         BEGIN; DELETE FROM events; DELETE FROM tags; COMMIT;
+         CREATE OR REPLACE SEQUENCE event_id;",
+    )?;
     for tool in tools {
         for output in &tool.outputs {
             let known = columns(case, &output.table)?;
@@ -155,5 +176,30 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
             }
         }
     }
+    // Stored in time order so that time filters can skip whole blocks.
+    case.db.execute_batch("CREATE OR REPLACE TABLE events AS SELECT * FROM events ORDER BY ts_utc, id")?;
+    restore_tags(case)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_survive_a_new_run() {
+        let dir = std::env::temp_dir().join(format!("ah-tags-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        let tools: Vec<Tool> = vec![serde_yaml_ng::from_str(
+            "{id: d, name: D, exe: d.exe, select: [x], args: [], outputs: [{match: x, table: d_t, events: [{time: t, type: run, description: '{n}'}]}]}",
+        ).unwrap()];
+        case.db.execute_batch("CREATE TABLE d_t(t VARCHAR, n VARCHAR); INSERT INTO d_t VALUES ('2020-01-02 03:04:05','a');").unwrap();
+        build_events(&case, &tools).unwrap();
+        case.db.execute_batch("INSERT INTO tags SELECT id, 'bad', 'n', now()::TIMESTAMP FROM events").unwrap();
+        build_events(&case, &tools).unwrap();
+        let tag: String = case.db.query_row("SELECT t.tag FROM tags t JOIN events e ON e.id = t.event_id", [], |r| r.get(0)).unwrap();
+        assert_eq!(tag, "bad");
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
