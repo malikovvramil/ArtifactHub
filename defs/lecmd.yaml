@@ -1,0 +1,12 @@
+id: lecmd
+name: LECmd
+exe: LECmd.exe
+wave: 2
+select: ['\.lnk$']
+args: ["-d", "{input}", "--csv", "{out}", "--csvf", "lnk.csv"]
+outputs:
+  - match: 'lnk\.csv$'
+    table: lecmd_lnk
+    events:
+      - {time: SourceCreated, type: "Shortcut created (first open)", path: LocalPath, description: "{SourceFile} -> {LocalPath}"}
+      - {time: SourceModified, type: "Shortcut modified (last open)", path: LocalPath, description: "{SourceFile} -> {LocalPath}"}

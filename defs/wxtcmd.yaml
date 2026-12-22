@@ -1,0 +1,8 @@
+id: wxtcmd
+name: WxTCmd
+exe: WxTCmd.exe
+wave: 3
+select: ['/ActivitiesCache\.db$']
+also: ['/ActivitiesCache\.db-(wal|shm)$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}"]

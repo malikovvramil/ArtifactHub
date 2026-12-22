@@ -1,0 +1,141 @@
+//! Read-only reader for AccessData AD1 logical images.
+//! Format knowledge adapted from ad1-viewer (MIT), Copyright (c) 2026 Animesh Roy,
+//! https://github.com/anir0y/ad1-viewer
+use anyhow::{bail, Result};
+use flate2::read::ZlibDecoder;
+use memmap2::Mmap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+
+const BASE: u64 = 0x200;
+const WINDOW: usize = 0x12000;
+const MAX_NODES: usize = 5_000_000;
+
+pub struct Entry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    meta: u64,
+    chunks: u64,
+}
+
+pub struct Ad1 {
+    map: Mmap,
+}
+
+impl Ad1 {
+    pub fn open(path: &Path) -> Result<Self> {
+        if path.with_extension("ad2").exists() {
+            bail!("split AD1 images (.ad2, ...) are not supported yet");
+        }
+        // Safety: the evidence file is only read and must not change during a case.
+        let map = unsafe { Mmap::map(&File::open(path)?)? };
+        let image = Ad1 { map };
+        if image.bytes(0, 15) != Some(b"ADSEGMENTEDFILE") {
+            bail!("not an AD1 file, or it is encrypted");
+        }
+        if image.u64(0x28) != Some(BASE) || image.bytes(BASE, 14) != Some(b"ADLOGICALIMAGE") {
+            bail!("unexpected AD1 logical image header");
+        }
+        Ok(image)
+    }
+
+    fn bytes(&self, off: u64, len: u64) -> Option<&[u8]> {
+        let start = usize::try_from(off).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        self.map.get(start..end)
+    }
+    fn u32(&self, off: u64) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes(off, 4)?.try_into().ok()?))
+    }
+    fn u64(&self, off: u64) -> Option<u64> {
+        Some(u64::from_le_bytes(self.bytes(off, 8)?.try_into().ok()?))
+    }
+    fn abs(rel: u64) -> u64 {
+        BASE.saturating_add(rel)
+    }
+
+    /// Every file and folder. Iterative, and safe against loops and bad offsets.
+    pub fn entries(&self) -> Result<Vec<Entry>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<(u64, String)> = Vec::new();
+        if let Some(first) = self.u32(BASE + 0x24).filter(|v| *v != 0) {
+            stack.push((Self::abs(first as u64), String::new()));
+        }
+        while let Some((off, parent)) = stack.pop() {
+            if !seen.insert(off) {
+                continue;
+            }
+            if seen.len() > MAX_NODES {
+                bail!("too many objects (corrupt image?)");
+            }
+            let (Some(next), Some(child), Some(meta), Some(chunks), Some(size), Some(len)) = (
+                self.u64(off),
+                self.u64(off.saturating_add(8)),
+                self.u64(off.saturating_add(16)),
+                self.u64(off.saturating_add(24)),
+                self.u64(off.saturating_add(32)),
+                self.u32(off.saturating_add(0x2c)),
+            ) else {
+                continue;
+            };
+            let Some(name) = self.bytes(off.saturating_add(0x30), len as u64) else { continue };
+            let name = String::from_utf8_lossy(name);
+            let path = if parent.is_empty() { name.into_owned() } else { format!("{parent}/{name}") };
+            if next != 0 {
+                stack.push((Self::abs(next), parent));
+            }
+            if child != 0 {
+                stack.push((Self::abs(child), path.clone()));
+            }
+            out.push(Entry { path, is_dir: child != 0, size, meta, chunks });
+        }
+        Ok(out)
+    }
+
+    pub fn attributes(&self, entry: &Entry) -> HashMap<u32, String> {
+        let mut attrs = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut off = if entry.meta == 0 { 0 } else { Self::abs(entry.meta) };
+        while off != 0 && seen.insert(off) {
+            let (Some(next), Some(key), Some(len)) =
+                (self.u64(off), self.u32(off.saturating_add(12)), self.u32(off.saturating_add(16)))
+            else {
+                break;
+            };
+            if len > 1 << 20 {
+                break;
+            }
+            let Some(value) = self.bytes(off.saturating_add(20), len as u64) else { break };
+            attrs.insert(key, String::from_utf8_lossy(value).into_owned());
+            off = if next == 0 { 0 } else { Self::abs(next) };
+        }
+        attrs
+    }
+
+    pub fn copy_to(&self, entry: &Entry, out: &mut impl Write) -> Result<()> {
+        if entry.is_dir || entry.chunks == 0 {
+            return Ok(());
+        }
+        let desc = Self::abs(entry.chunks);
+        let Some(count) = self.u64(desc) else { bail!("bad chunk table") };
+        let mut buffer = Vec::with_capacity(0x10000);
+        let mut written = 0u64;
+        for i in 0..count {
+            let Some(rel) = self.u64(desc.saturating_add(8 + i.saturating_mul(8))) else { bail!("bad chunk table") };
+            let start = usize::try_from(Self::abs(rel))?;
+            let Some(tail) = self.map.get(start..) else { bail!("chunk outside the image") };
+            buffer.clear();
+            ZlibDecoder::new(&tail[..tail.len().min(WINDOW)]).take(1 << 24).read_to_end(&mut buffer)?;
+            written += buffer.len() as u64;
+            if written > entry.size.saturating_add(1 << 20) {
+                bail!("file is larger than the image says");
+            }
+            out.write_all(&buffer)?;
+        }
+        Ok(())
+    }
+}

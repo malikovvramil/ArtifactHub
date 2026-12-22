@@ -1,0 +1,7 @@
+id: recentfilecacheparser
+name: RecentFileCacheParser
+exe: RecentFileCacheParser.exe
+wave: 3
+select: ['(^|/)RecentFileCache\.bcf$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}", "--csvf", "recentfilecache.csv"]

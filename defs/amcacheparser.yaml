@@ -1,0 +1,7 @@
+id: amcacheparser
+name: AmcacheParser
+exe: AmcacheParser.exe
+select: ['(^|/)Amcache\.hve$']
+also: ['(^|/)Amcache\.hve\.LOG\d$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}", "--csvf", "amcache.csv"]

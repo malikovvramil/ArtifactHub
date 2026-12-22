@@ -1,0 +1,7 @@
+id: sqlecmd
+name: SQLECmd
+exe: SQLECmd.exe
+wave: 3
+select: ['/(History|places\.sqlite|Web Data|Cookies|cookies\.sqlite|WebCacheV01\.dat|ActivitiesCache\.db)$']
+also: ['/(History|places\.sqlite|Web Data|Cookies|cookies\.sqlite)-(wal|shm|journal)$']
+args: ["-d", "{input}", "--csv", "{out}"]

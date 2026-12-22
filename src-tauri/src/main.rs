@@ -1,0 +1,157 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use artifacthub_core::{case::Case, engine, query, toolmgr};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+
+const GUI_TOOLS: [&str; 7] = [
+    "TimelineExplorer.exe", "RegistryExplorer.exe", "ShellBagsExplorer.exe", "MFTExplorer.exe",
+    "JumpListExplorer.exe", "EZViewer.exe", "SDBExplorer.exe",
+];
+
+#[derive(Default, Clone)]
+struct App(Arc<Mutex<Option<Case>>>);
+
+type Answer<T> = Result<T, String>;
+
+/// Run work on a background thread with the open case.
+async fn with_case<T: Send + 'static>(
+    app: State<'_, App>,
+    work: impl FnOnce(&Case) -> anyhow_like::Result<T> + Send + 'static,
+) -> Answer<T> {
+    let shared = app.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = shared.lock().map_err(|_| "a previous task crashed; restart the app".to_string())?;
+        let case = guard.as_ref().ok_or("open a case first")?;
+        work(case).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+mod anyhow_like {
+    pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+#[tauri::command]
+fn default_case_folder() -> String {
+    toolmgr::home().join("cases").join("NewCase").to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+async fn open_case(app: State<'_, App>, folder: String) -> Answer<String> {
+    let shared = app.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = shared.lock().map_err(|_| "restart the app".to_string())?;
+        *guard = None;
+        let case = Case::open(&PathBuf::from(folder)).map_err(|e| e.to_string())?;
+        let evidence = case.db.query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get::<_, String>(0));
+        *guard = Some(case);
+        Ok(evidence.unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+struct Found {
+    id: String,
+    name: String,
+    count: usize,
+}
+
+#[tauri::command]
+async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answer<Vec<Found>> {
+    with_case(app, move |case| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        let (_, items) = engine::scan(case, &PathBuf::from(evidence), &report)?;
+        Ok(engine::inventory(&items)?
+            .into_iter()
+            .map(|(tool, count)| Found { id: tool.id, name: tool.name, count })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Vec<String>) -> Answer<()> {
+    with_case(app, move |case| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        engine::run(case, &PathBuf::from(evidence), Some(&tools), &report)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn timeline(app: State<'_, App>, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
+    with_case(app, move |case| Ok(query::timeline(case, &filter, offset, limit.clamp(1, 1000))?)).await
+}
+
+#[tauri::command]
+async fn artifacts(app: State<'_, App>) -> Answer<Vec<String>> {
+    with_case(app, |case| Ok(query::artifacts(case)?)).await
+}
+
+#[tauri::command]
+async fn raw_row(app: State<'_, App>, event: i64) -> Answer<Vec<(String, Option<String>)>> {
+    with_case(app, move |case| Ok(query::raw_row(case, event)?)).await
+}
+
+#[tauri::command]
+async fn set_tag(app: State<'_, App>, event: i64, tag: String, note: String) -> Answer<()> {
+    with_case(app, move |case| Ok(query::set_tag(case, event, &tag, &note)?)).await
+}
+
+#[tauri::command]
+async fn tables(app: State<'_, App>) -> Answer<Vec<(String, i64)>> {
+    with_case(app, |case| Ok(query::tables(case)?)).await
+}
+
+#[tauri::command]
+async fn table(app: State<'_, App>, name: String, text: String, offset: i64, limit: i64) -> Answer<query::Page> {
+    with_case(app, move |case| Ok(query::table(case, &name, &text, offset, limit.clamp(1, 1000))?)).await
+}
+
+#[tauri::command]
+async fn report(app: State<'_, App>) -> Answer<String> {
+    with_case(app, |case| Ok(query::report(case)?.to_string_lossy().into_owned())).await
+}
+
+#[tauri::command]
+fn gui_tools() -> Vec<String> {
+    let names: Vec<String> = GUI_TOOLS.map(String::from).to_vec();
+    let mut found: Vec<String> = toolmgr::find(&names).into_keys().collect();
+    found.sort();
+    found
+}
+
+#[tauri::command]
+async fn open_tool(name: String) -> Answer<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !GUI_TOOLS.contains(&name.as_str()) {
+            return Err("unknown tool".to_string());
+        }
+        let status = toolmgr::resolve(std::slice::from_ref(&name)).map_err(|e| e.to_string())?;
+        let tool = status.get(&name).filter(|s| s.signed).ok_or("not found or signature check failed")?;
+        Command::new(&tool.path).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(App::default())
+        .invoke_handler(tauri::generate_handler![
+            default_case_folder, open_case, scan, run, timeline, artifacts, raw_row, set_tag,
+            tables, table, report, gui_tools, open_tool
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running ArtifactHub");
+}

@@ -1,0 +1,6 @@
+id: sumecmd
+name: SumECmd
+exe: SumECmd.exe
+wave: 3
+select: ['^Windows/System32/LogFiles/SUM/[^/]+\.mdb$']
+args: ["-d", "{input}", "--csv", "{out}"]

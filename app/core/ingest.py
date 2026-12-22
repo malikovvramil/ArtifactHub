@@ -40,7 +40,7 @@ def table_name(tool: Tool, csv: Path) -> str:
 def load_csv(case: Case, job_id: str, tool: Tool, csv: Path) -> None:
     table = table_name(tool, csv)
     read = ("SELECT * FROM read_csv(?, header=true, all_varchar=true, delim=',', quote='\"', escape='\"',"
-            " null_padding=true, strict_mode=false, max_line_size=33554432)")
+            " null_padding=true, strict_mode=false, max_line_size=33554432, parallel=false)")
     exists = case.db.execute("SELECT 1 FROM information_schema.tables WHERE table_name = ?", [table]).fetchone()
     if exists:
         case.db.execute(f"INSERT INTO {quote(table)} BY NAME {read}", [str(csv)])

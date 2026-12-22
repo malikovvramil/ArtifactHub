@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ArtifactHub",
+  "version": "0.1.0",
+  "identifier": "io.github.malikovvramil.artifacthub",
+  "build": { "frontendDist": "../ui/dist" },
+  "app": {
+    "windows": [{ "title": "ArtifactHub", "width": 1280, "height": 820, "minWidth": 900, "minHeight": 600 }],
+    "security": { "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

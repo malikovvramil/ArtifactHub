@@ -1,0 +1,155 @@
+//! Load tool CSVs into DuckDB and turn mapped columns into timeline events.
+use crate::case::Case;
+use crate::defs::Tool;
+use crate::toolmgr::sha256;
+use anyhow::Result;
+use duckdb::{params, params_from_iter};
+use regex::{Regex, RegexBuilder};
+use std::path::Path;
+
+pub fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+pub fn columns(case: &Case, table: &str) -> Result<Vec<String>> {
+    let mut stmt = case.db.prepare(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
+    )?;
+    let rows = stmt.query_map(params![table], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Tables created from tool output (everything except the fixed schema).
+pub fn tool_tables(case: &Case) -> Result<Vec<String>> {
+    let mut stmt = case.db.prepare(
+        "SELECT table_name FROM information_schema.tables WHERE table_name NOT IN \
+         ('info','files','extracted','jobs','outputs','events','tags') ORDER BY 1",
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn table_name(tool: &Tool, csv: &Path) -> Result<String> {
+    let file = csv.file_name().unwrap_or_default().to_string_lossy();
+    for output in &tool.outputs {
+        if RegexBuilder::new(&output.pattern).case_insensitive(true).build()?.is_match(&file) {
+            return Ok(output.table.clone());
+        }
+    }
+    // Drop run time stamps and database GUIDs so names stay stable between runs.
+    let stem = csv.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let stem = Regex::new(r"^\d{14,}_|[_-][0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")?.replace_all(&stem, "");
+    let stem = Regex::new(r"\W+")?.replace_all(&stem, "_");
+    let stem = stem.trim_matches('_');
+    Ok(if stem.starts_with(&tool.id) { stem.to_string() } else { format!("{}_{stem}", tool.id) })
+}
+
+pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path) -> Result<()> {
+    let table = table_name(tool, csv)?;
+    let path = csv.to_string_lossy();
+    // parallel=false: tool output has quoted line breaks, which the parallel reader rejects.
+    let read = "SELECT * FROM read_csv(?, header=true, all_varchar=true, delim=',', quote='\"', escape='\"', \
+                null_padding=true, strict_mode=false, max_line_size=33554432, parallel=false)";
+    let target = quote(&table);
+    let sql = if columns(case, &table)?.is_empty() {
+        format!("CREATE TABLE {target} AS {read}")
+    } else {
+        // New columns from another file are added before appending by name.
+        let mut existing = columns(case, &table)?;
+        let mut stmt = case.db.prepare(&format!("DESCRIBE {read}"))?;
+        let incoming: Vec<String> = stmt.query_map(params![path], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        for column in incoming {
+            if !existing.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
+                case.db.execute_batch(&format!("ALTER TABLE {target} ADD COLUMN {} VARCHAR", quote(&column)))?;
+                existing.push(column);
+            }
+        }
+        format!("INSERT INTO {target} BY NAME {read}")
+    };
+    let rows = case.db.execute(&sql, params![path])?;
+    let rows = if sql.starts_with("CREATE") {
+        case.db.query_row(&format!("SELECT count(*) FROM {target}"), [], |r| r.get::<_, i64>(0))?
+    } else {
+        rows as i64
+    };
+    case.db.execute("INSERT INTO outputs VALUES (?, ?, ?, ?, ?)", params![job, path, sha256(csv)?, table, rows])?;
+    Ok(())
+}
+
+/// Show evidence paths instead of the case's extracted copies. The CSVs keep the originals.
+pub fn relativise_sources(case: &Case) -> Result<()> {
+    let prefix = format!("{}{}extracted{}", case.folder.display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+    for table in tool_tables(case)? {
+        for column in columns(case, &table)? {
+            if ["SourceFile", "SourceFilename", "SourceName", "HivePath"].contains(&column.as_str()) {
+                let (t, c) = (quote(&table), quote(&column));
+                // Drop "<case>\extracted\<tool id>\".
+                case.db.execute(
+                    &format!("UPDATE {t} SET {c} = regexp_replace(substr({c}, length(?) + 1), '^[^\\\\/]+[\\\\/]', '') WHERE starts_with({c}, ?)"),
+                    params![prefix, prefix],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// "Run {Name}" -> SQL concatenation; unknown columns become empty.
+fn template(text: &str, known: &[String], values: &mut Vec<String>) -> String {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match (rest.find('{'), rest.find('}')) {
+            (Some(open), Some(close)) if open < close => {
+                if open > 0 {
+                    parts.push("?".to_string());
+                    values.push(rest[..open].to_string());
+                }
+                let column = &rest[open + 1..close];
+                parts.push(if known.iter().any(|c| c == column) {
+                    format!("coalesce({}, '')", quote(column))
+                } else {
+                    "''".to_string()
+                });
+                rest = &rest[close + 1..];
+            }
+            _ => {
+                parts.push("?".to_string());
+                values.push(rest.to_string());
+                break;
+            }
+        }
+    }
+    if parts.is_empty() { "''".to_string() } else { parts.join(" || ") }
+}
+
+pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
+    case.db.execute_batch("DELETE FROM events; DELETE FROM tags; CREATE OR REPLACE SEQUENCE event_id;")?;
+    for tool in tools {
+        for output in &tool.outputs {
+            let known = columns(case, &output.table)?;
+            for event in &output.events {
+                if !known.contains(&event.time) {
+                    continue;
+                }
+                let column = |name: &str| if known.iter().any(|c| c == name) { quote(name) } else { "NULL".into() };
+                let mut values = Vec::new();
+                let kind = template(&event.kind, &known, &mut values);
+                values.push(tool.name.clone());
+                let description = template(&event.description, &known, &mut values);
+                values.push(output.table.clone());
+                let sql = format!(
+                    "INSERT INTO events SELECT nextval('event_id'), ts, {kind}, ?, {user}, {path}, {description}, ?, rid \
+                     FROM (SELECT rowid AS rid, try_cast({time} AS TIMESTAMP) AS ts, * FROM {table}) \
+                     WHERE ts IS NOT NULL AND ts > TIMESTAMP '1980-01-01'",
+                    user = column(&event.user),
+                    path = column(&event.path),
+                    time = quote(&event.time),
+                    table = quote(&output.table),
+                );
+                case.db.execute(&sql, params_from_iter(values))?;
+            }
+        }
+    }
+    Ok(())
+}

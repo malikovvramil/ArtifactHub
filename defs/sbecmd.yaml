@@ -1,0 +1,7 @@
+id: sbecmd
+name: SBECmd
+exe: SBECmd.exe
+wave: 2
+select: ['^Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
+also: ['(NTUSER|UsrClass)\.dat\.LOG\d$']
+args: ["-d", "{input}", "--csv", "{out}"]

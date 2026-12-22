@@ -1,0 +1,12 @@
+id: mftecmd
+name: MFTECmd
+exe: MFTECmd.exe
+select: ['^\$MFT$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}", "--csvf", "mft.csv"]
+outputs:
+  - match: '^mft\.csv$'
+    table: mftecmd_mft
+    events:
+      - {time: Created0x10, type: "File created", path: FileName, description: "{ParentPath}\\{FileName}"}
+      - {time: LastModified0x10, type: "File modified", path: FileName, description: "{ParentPath}\\{FileName}"}
