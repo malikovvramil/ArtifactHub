@@ -2,7 +2,7 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{content, hidden, ingest, native, toolmgr};
+use crate::{content, hashes, hidden, ingest, native, online, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
@@ -112,14 +112,14 @@ struct Finished<'a> {
 }
 
 fn built_in(tool: &Tool) -> bool {
-    matches!(tool.mode.as_str(), "native" | "content" | "hidden")
+    matches!(tool.mode.as_str(), "native" | "content" | "hidden" | "hashes" | "hashes_online")
 }
 
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
     let total = Instant::now();
     let tools: Vec<Tool> = load_all()?
         .into_iter()
-        .filter(|t| only.is_none_or(|ids| ids.contains(&t.id)))
+        .filter(|t| only.map_or(!t.optional, |ids| ids.contains(&t.id)))
         .collect();
     let (source, items) = scan(case, evidence, progress)?;
     let names: Vec<String> = tools.iter().filter(|t| !built_in(t)).map(|t| t.exe.clone()).collect();
@@ -155,7 +155,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             std::fs::remove_dir_all(&root)?;
         }
         // Reads straight from the evidence, so nothing is copied for it.
-        if tool.mode == "content" || tool.mode == "hidden" {
+        if matches!(tool.mode.as_str(), "content" | "hidden" | "hashes" | "hashes_online") {
             launches.push(Launch { tool, info, root, target: PathBuf::new(), number: 1, user: None, file: None });
             continue;
         }
@@ -222,6 +222,8 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         |launch| match launch.tool.mode.as_str() {
             "content" => index_content(case_folder_of(&launch), launch, &source, &items),
             "hidden" => find_hidden(case_folder_of(&launch), launch, &source, &items),
+            "hashes" => check_hashes(case_folder_of(&launch), launch, &source, &items),
+            "hashes_online" => ask_online(case_folder_of(&launch), launch, &source, &items),
             "native" => run_parser(case_folder_of(&launch), launch),
             _ => run_tool(case_folder_of(&launch), launch),
         },
@@ -372,6 +374,42 @@ fn find_hidden<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, it
         let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
         let done = hidden::scan(source, &chosen, out)?;
         Ok(format!("{} files looked into, {} findings, {} too large to read", done.read, done.found, done.too_large))
+    })
+}
+
+fn check_hashes<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "built-in signature and hash check".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        // Made even when empty, so it is clear where a hash set goes.
+        let sets = toolmgr::home().join("hashsets");
+        let _ = std::fs::create_dir_all(&sets);
+        let done = hashes::check(source, &chosen, &sets, out)?;
+        let mut said = format!(
+            "{} programs checked, {} listed in {} hash set(s), {} too large to read",
+            done.read, done.listed, done.sets, done.too_large
+        );
+        if done.sets == 0 {
+            said.push_str(&format!("\nno hash set found in {}", sets.display()));
+        }
+        said.push_str("\nWindows files are judged by this computer's catalogs: ones from another Windows build can show no signature.");
+        for problem in done.unreadable {
+            said.push_str(&format!("\ncould not read {problem}"));
+        }
+        Ok(said)
+    })
+}
+
+fn ask_online<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "online hash lookup at hashlookup.circl.lu".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = online::check(source, &chosen, out)?;
+        let mut said = format!("{} programs, {} hashes sent, {} listed by CIRCL", done.files, done.hashes, done.listed);
+        if done.unanswered > 0 {
+            said.push_str(&format!("\n{} hashes got no answer: {}", done.unanswered, done.problem.unwrap_or_default()));
+        }
+        Ok(said)
     })
 }
 

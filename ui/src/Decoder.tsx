@@ -22,7 +22,9 @@ export function Decoder({ active, request }: Props) {
     if (active) box.current?.focus();
   }, [active]);
   useEffect(() => {
-    if (request) setInput(request.text);
+    if (!request) return;
+    setInput(request.text);
+    setCopied("");
   }, [request?.id]);
 
   // Only the end: leading spaces can be part of what is being encoded.

@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { api, type Filter } from "./api";
 import { OpenFile } from "./context";
 import { DataView } from "./DataView";
@@ -18,12 +18,16 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   const [note, setNote] = useState("");
   const [saved, setSaved] = useState("");
   const openFile = useContext(OpenFile);
+  const latest = useRef(0);
 
   const select = (row: Record<string, string>, set: Picked["set"], reload: Picked["reload"]) => {
     setPicked({ row, set, reload });
     setTag(row.tag);
     setNote(row.note);
-    api.rawRow(Number(row.id)).then(setRaw, (e) => onError(String(e)));
+    // The fields of the row picked before must not sit under this one, nor arrive late.
+    const id = ++latest.current;
+    setRaw([]);
+    api.rawRow(Number(row.id)).then((r) => id === latest.current && setRaw(r), (e) => onError(String(e)));
   };
 
   const only = (column: string, op: string, value: string) =>
@@ -42,7 +46,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
       {picked && (
         <aside>
           <div className="row">
-            <button onClick={() => around(picked.row.ts_utc)}>
+            <button disabled={!picked.row.ts_utc} onClick={() => around(picked.row.ts_utc)}>
               ±5 minutes
             </button>
             <button disabled={!file} onClick={() => only("", "contains", file)}>Same file</button>

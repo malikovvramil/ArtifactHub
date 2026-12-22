@@ -1,0 +1,12 @@
+# Not a program: Windows checks the signatures, and hashes are looked up in the sets kept in
+# the "hashsets" folder beside "tools". Nothing is sent anywhere.
+id: hashes
+name: Signatures and known hashes
+exe: ""
+wave: 3
+mode: hashes
+select: ['(?i)\.(exe|dll|sys|msi|ocx|cpl|scr|efi)$']
+args: []
+outputs:
+  - match: 'hashes\.csv$'
+    table: file_hashes

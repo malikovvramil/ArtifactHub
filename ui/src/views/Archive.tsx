@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { api, type ArchiveEntry } from "../api";
-import { useLoad, Waiting } from "./common";
+import { useLoad, useTimeText, Waiting } from "./common";
 
 const SHOWN = 2000;
 
@@ -19,6 +19,7 @@ export function ArchiveView({ path, name, viewer }: Props) {
   const [opening, setOpening] = useState<number>();
   const [failed, setFailed] = useState("");
   const [inner, setInner] = useState<Inner>();
+  const timeText = useTimeText();
 
   if (!data) return <Waiting error={error} />;
 
@@ -68,7 +69,7 @@ export function ArchiveView({ path, name, viewer }: Props) {
                 onKeyDown={(e) => e.key === "Enter" && open(entry, index)}>
                 <td className="entry-name" title={entry.name}>{entry.name}</td>
                 <td className="num">{entry.folder ? "folder" : entry.size.toLocaleString()}</td>
-                <td>{entry.modified}</td>
+                <td>{timeText(entry.modified)}</td>
                 <td>{entry.encrypted ? "yes" : ""}</td>
               </tr>
             ))}

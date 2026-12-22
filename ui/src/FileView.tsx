@@ -165,9 +165,9 @@ function TableRows({ path, table, count, offset, setOffset }: RowsProps) {
         )}
       </div>
       <div className="pager">
-        <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - ROWS))}>Previous</button>
+        <button disabled={offset === 0} onClick={() => { setSelected(undefined); setOffset(Math.max(0, offset - ROWS)); }}>Previous</button>
         <span>{count === 0 ? "0 rows" : `${offset + 1}–${Math.min(offset + ROWS, count)} of ${count.toLocaleString()}`}</span>
-        <button disabled={offset + ROWS >= count} onClick={() => setOffset(offset + ROWS)}>Next</button>
+        <button disabled={offset + ROWS >= count} onClick={() => { setSelected(undefined); setOffset(offset + ROWS); }}>Next</button>
       </div>
     </div>
   );

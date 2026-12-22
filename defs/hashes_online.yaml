@@ -1,0 +1,13 @@
+# Not a program, and off unless ticked: sends the SHA-1 of each program to hashlookup.circl.lu.
+# Data there is CC-BY, https://www.circl.lu/services/hashlookup/
+id: hashes_online
+name: "Online hash lookup (CIRCL): sends hashes to circl.lu"
+exe: ""
+wave: 3
+mode: hashes_online
+optional: true
+select: ['(?i)\.(exe|dll|sys|msi|ocx|cpl|scr|efi)$']
+args: []
+outputs:
+  - match: 'online\.csv$'
+    table: online_hashes

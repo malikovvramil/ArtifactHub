@@ -5,8 +5,12 @@ import { markUtc, useTime } from "./time";
 import { filePath, traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
+import { addKnown, knownRules, setKnown, useKnown } from "./known";
 
 const SIZES = [100, 200, 500, 1000, 5000];
+
+const comparesTime = (r: Rule): boolean =>
+  "items" in r ? r.items.some(comparesTime) : ["before", "after", "between"].includes(r.op);
 
 /** Cell tooltip; an e-mail body or a message would otherwise cover the screen. */
 export const tip = (value: string | null) => (value && value.length > 300 ? `${value.slice(0, 300)}…` : value ?? "");
@@ -59,15 +63,24 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const openFile = useContext(OpenFile);
   const decode = useContext(DecodeValue);
   const time = useTime();
-  const [applied, setApplied] = useState(extra);
+  const known = useKnown();
+  // These are always shown whole (see known.rs), so nothing offers to hide in them.
+  const judged = !/^(hidden_content$|file_hashes$|online_hashes$|lecmd|jlecmd)/.test(source);
+  const [listed, setListed] = useState<string>();
+  const [applied, setApplied] = useState({ extra, known });
   // Other rows are hidden now, so the page, counts and export note no longer hold.
-  if (applied !== extra) {
-    setApplied(extra);
+  if (applied.extra !== extra || applied.known !== known) {
+    setApplied({ extra, known });
+    setListed(undefined);
     setOffset(0);
     setFacets(undefined);
     setSaved("");
   }
-  const full = (f: Filter): Filter => (extra ? { ...f, rule: { any: false, items: [f.rule, ...extra] } } : f);
+  const full = (f: Filter): Filter => ({
+    ...(extra ? { ...f, rule: { any: false, items: [f.rule, ...extra] } } : f),
+    hide_known: known.on,
+    known: known.rules,
+  });
 
   useEffect(() => {
     if (initial) used.add(initial);
@@ -88,6 +101,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       api.page(source, full(filter), offset, size).then(
         (p) => {
           if (!current) return;
+          // The list can have shrunk under a remembered page.
+          if (p.total > 0 && offset >= p.total) return setOffset(0);
           setData(p);
           setBusy(false);
           setSelected(undefined);
@@ -104,7 +119,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       current = false;
       clearTimeout(timer);
     };
-  }, [source, filter, extra, offset, size, version]);
+  }, [source, filter, extra, known, offset, size, version]);
 
   // Esc closes what is open; Ctrl+F goes to the search box of the view on screen.
   useEffect(() => {
@@ -114,6 +129,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         setMenu(undefined);
         setFacets(undefined);
         setChoosing(false);
+        setListed(undefined);
         setSelected(undefined);
       } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -153,7 +169,10 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const exportAll = () => {
     setSaved("Exporting…");
     api.export(source, full(filter)).then(
-      ([path, rows]) => setSaved(`${rows.toLocaleString()} rows saved to ${path}`),
+      ([path, rows]) => {
+        const left = known.on && data?.hidden ? `; ${data.hidden.toLocaleString()} known-good rows left out` : "";
+        setSaved(`${rows.toLocaleString()} rows saved to ${path}${left}`);
+      },
       (e) => {
         setSaved("");
         onError(String(e));
@@ -176,11 +195,29 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           <button aria-expanded={choosing} onClick={() => setChoosing(!choosing)}>Columns</button>
           <button disabled={!total} onClick={exportAll}>Export CSV</button>
           {toolbar}
+          {judged && <>
+          <label className="check" title="Leaves out Windows' own component folders and the paths you listed. Nothing is deleted.">
+            <input type="checkbox" checked={known.on} onChange={(e) => setKnown({ ...known, on: e.target.checked })} />
+            Hide known-good
+          </label>
+          <button aria-expanded={listed !== undefined}
+            onClick={() => setListed(listed === undefined ? known.rules.join("\n") : undefined)}>
+            Known list
+          </button>
+          </>}
         </div>
         {(filter.from || filter.to) && data && (
           <p className="note full">
             {data.time_columns.length ? `Time range checks: ${data.time_columns.join(", ")} (UTC unless a column says local)` : "This table has no time column."}
             {!time.utc && data.time_columns.length > 0 && ` Enter From and To in UTC, not in ${time.zone}.`}
+          </p>
+        )}
+        {!time.utc && !filter.from && !filter.to && comparesTime(filter.rule) && (
+          <p className="note full">Times typed in conditions are UTC, not {time.zone}.</p>
+        )}
+        {known.on && data && data.hidden > 0 && (
+          <p className="note full" role="status">
+            {data.hidden.toLocaleString()} matching rows are hidden as known-good. Nothing is deleted; untick to see them.
           </p>
         )}
         {saved && <p className="note full" role="status">{saved}</p>}
@@ -246,6 +283,27 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             ))}
           </div>
         )}
+        {listed !== undefined && (
+          <div className="facets">
+            <div className="row">
+              <strong>Known-good list</strong>
+              <button onClick={() => setListed(undefined)}>Close</button>
+            </div>
+            <p className="note">
+              Always included, on the system drive: WinSxS, servicing, DriverStore, SystemApps, SystemResources,
+              ImmersiveControlPanel and Microsoft's Store apps. A file there can still be bad.
+            </p>
+            <p className="note">
+              Never hidden: tagged rows, shortcuts and jump lists, rows with arguments, and files the hidden scan listed.
+            </p>
+            <p className="note">Add your own, one per line: a folder, a full path, or name:file.exe</p>
+            <textarea aria-label="Your known-good paths" value={listed} onChange={(e) => setListed(e.target.value)} />
+            <button onClick={() => {
+              setKnown({ on: true, rules: listed.split("\n").map((l) => l.trim()).filter(Boolean) });
+              setListed(undefined);
+            }}>Save and hide</button>
+          </div>
+        )}
         {facets && (
           <div className="facets">
             <div className="row">
@@ -282,7 +340,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 340)) }}>
+        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 390)) }}>
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
@@ -294,6 +352,9 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             if (as) trace(as.kind, as.value);
           }}>Trace across all tools</button>
           <button disabled={!menu.value} onClick={() => decode(markUtc(menu.value, menu.column))}>Decode</button>
+          {judged && knownRules(menu.column, menu.value).map(([label, rule]) => (
+            <button key={label} onClick={() => addKnown(rule)}>{label}</button>
+          ))}
           <button disabled={!menu.value} onClick={() => navigator.clipboard.writeText(time.show(menu.value, menu.column))}>Copy</button>
           {time.show(menu.value, menu.column) !== menu.value && (
             <button onClick={() => navigator.clipboard.writeText(menu.value)}>Copy original UTC value</button>

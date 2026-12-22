@@ -4,11 +4,11 @@ const ZONES = Intl.supportedValuesOf("timeZone").filter((z) => z !== "UTC");
 
 /** How times are shown everywhere; the data itself stays UTC. */
 export function TimeControl() {
-  const { settings, utc, zone } = useTime();
+  const { settings, utc } = useTime();
   return (
     <span className={utc ? "timeset" : "timeset other"}
       title="Changes display only: stored values, filters, sorting and export stay UTC.">
-      <span>{utc ? "Time" : `Times in ${zone}`}</span>
+      <span>{utc ? "Time" : "Times in"}</span>
       <select aria-label="Time zone" value={settings.zone} onChange={(e) => setTimeSettings({ ...settings, zone: e.target.value })}>
         <option value="UTC">UTC</option>
         <option value="local">This computer ({computerZone()})</option>

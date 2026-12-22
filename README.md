@@ -18,3 +18,15 @@ cargo build --release
 Command line: `.\target\release\ah.exe <evidence> <case folder>`
 
 Tool definitions are in `defs\`, one YAML file per parser.
+
+## Signatures and hashes
+
+"Signatures and known hashes" checks each program's Windows signature on this
+computer and looks its hash up in the sets placed in `hashsets\`: NSRL RDSv3
+databases (`.db`) or text lists of SHA-1 / SHA-256 values (`.txt`, `.csv`).
+
+"Online hash lookup (CIRCL)" is off unless ticked. It sends the SHA-1 of each
+program, and nothing else, to [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/),
+whose data is licensed CC-BY.
+
+A listed hash means the file is known, not that it is safe.

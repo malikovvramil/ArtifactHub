@@ -16,6 +16,8 @@ const NAMES: Record<string, string> = {
   srum_network_usage: "Network usage per program",
   recmd_registry: "Registry (all entries)",
   hidden_content: "Hidden and disguised files",
+  file_hashes: "Signatures and known hashes",
+  online_hashes: "Online hash lookup (CIRCL)",
   registry_log_changes: "Registry: changed by transaction logs",
   skype_messages: "Skype messages",
   skype_contacts: "Skype contacts",

@@ -16,11 +16,11 @@ export function useLoad<T>(load: () => Promise<T>, key: string) {
   return state.key === key ? state : {};
 }
 
-/** Rewrites "YYYY-MM-DD HH:MM:SS UTC" inside a text in the chosen time zone and date format. */
+/** Rewrites "YYYY-MM-DD HH:MM:SS UTC" (or "…THH:MM:SSZ") inside a text in the chosen time zone and date format. */
 export function useTimeText() {
   const time = useTime();
   return (text: string) =>
-    text.replace(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) UTC/g, (_, at) => `${time.show(at)} ${time.utc ? "UTC" : time.zone}`);
+    text.replace(/(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?: UTC|Z\b)/g, (_, at) => `${time.show(at)} ${time.utc ? "UTC" : time.zone}`);
 }
 
 export const Waiting = ({ error }: { error?: string }) =>

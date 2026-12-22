@@ -2,6 +2,7 @@
 node_modules/
 ui/dist/
 tools/
+hashsets/
 cases/
 __pycache__/
 .pytest_cache/

@@ -21,6 +21,9 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
     return () => void stop.then((f) => f());
   }, []);
 
+  // A scan belongs to the folder and evidence it was made with.
+  useEffect(() => setFound([]), [folder, evidence]);
+
   const work = async (task: () => Promise<void>) => {
     setBusy(true);
     onError("");
@@ -44,7 +47,7 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
       await api.openCase(folder);
       const list = await api.scan(evidence);
       setFound(list);
-      setChosen(new Set(list.filter((f) => f.count > 0).map((f) => f.id)));
+      setChosen(new Set(list.filter((f) => f.count > 0 && !f.optional).map((f) => f.id)));
     });
 
   const run = () =>

@@ -63,6 +63,7 @@ struct Found {
     id: String,
     name: String,
     count: usize,
+    optional: bool,
 }
 
 #[tauri::command]
@@ -72,7 +73,7 @@ async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answe
         let (_, items) = engine::scan(case, &PathBuf::from(evidence), &report)?;
         Ok(engine::inventory(&items)?
             .into_iter()
-            .map(|(tool, count)| Found { id: tool.id, name: tool.name, count })
+            .map(|(tool, count)| Found { id: tool.id, name: tool.name, count, optional: tool.optional })
             .collect())
     })
     .await

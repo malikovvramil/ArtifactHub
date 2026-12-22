@@ -2,12 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 export { listen } from "@tauri-apps/api/event";
 export { open as pick } from "@tauri-apps/plugin-dialog";
 
-export type Page = { columns: string[]; rows: (string | null)[][]; total: number; time_columns: string[] };
-export type Found = { id: string; name: string; count: number };
+export type Page = { columns: string[]; rows: (string | null)[][]; total: number; time_columns: string[]; hidden: number };
+export type Found = { id: string; name: string; count: number; optional: boolean };
 export type Condition = { column: string; op: string; value: string };
 export type Group = { any: boolean; items: Rule[] };
 export type Rule = Condition | Group;
-export type Filter = { text: string; rule: Group; sort: string; descending: boolean; from: string; to: string };
+export type Filter = { text: string; rule: Group; sort: string; descending: boolean; from: string; to: string; hide_known?: boolean; known?: string[] };
 
 const TIME = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$/;
 export const validTime = (s: string) => TIME.test(s.trim());

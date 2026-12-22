@@ -270,7 +270,14 @@ fn appended(data: &[u8], format: &Format, end: usize, found: &mut Vec<Finding>) 
         return;
     }
     let program = format.name == "Windows program";
-    let severity = |wanted| if program { "low" } else { wanted };
+    // A few bytes that close like the format itself are what an earlier, longer save left behind.
+    let end_mark: &[u8] = match format.name {
+        "PNG image" => b"IEND\xAE\x42\x60\x82",
+        "JPEG image" => b"\xFF\xD9",
+        _ => b"",
+    };
+    let leftover = rest.len() <= 64 && !end_mark.is_empty() && rest.ends_with(end_mark);
+    let severity = |wanted| if program || leftover { "low" } else { wanted };
     let what = if program { "data attached after the program (normal for installers)".into() } else { format!("data appended after the end of the {}", format.name) };
     match embedded(data, end, data.len(), &[]) {
         Some(at) => {
@@ -400,8 +407,11 @@ pub fn inspect(name: &str, data: &[u8]) -> Vec<Finding> {
             None if listed(MARKED, &extension) => {
                 // Nothing but zeros is an empty or unrecovered file, not a disguise.
                 let empty = data.iter().all(|b| *b == 0);
+                let zeroed = data.len() > 512 && data[..512].iter().all(|b| *b == 0);
                 let mut finding = if empty {
                     note("low", format!("named .{extension} but holds only zero bytes"))
+                } else if zeroed {
+                    note("low", format!("named .{extension} but its beginning is zeroed: damaged or partly recovered"))
                 } else {
                     note("medium", format!("named .{extension} but does not start like one"))
                 };
@@ -575,6 +585,9 @@ mod tests {
         let mut zipped = png();
         zipped.extend_from_slice(b"PK\x03\x04rest of an archive");
         assert_eq!(inspect("a.png", &zipped)[0].kind, "ZIP archive");
+        let mut tail = png();
+        tail.extend_from_slice(b"old IEND\xAE\x42\x60\x82");
+        assert_eq!(inspect("a.png", &tail)[0].severity, "low");
         let mut text = png();
         text.extend_from_slice(b"the password is under the mat");
         let found = inspect("a.png", &text);

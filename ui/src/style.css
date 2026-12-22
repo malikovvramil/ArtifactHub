@@ -11,9 +11,9 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); }
 #root { height: 100vh; display: flex; flex-direction: column; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 24px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
-header nav { display: flex; gap: 2px; }
-header nav button { border-color: transparent; background: none; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header nav { display: flex; flex-wrap: wrap; }
+header nav button { border-color: transparent; background: none; padding: 4px 7px; }
 button, input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.45; }
@@ -64,6 +64,7 @@ dd { margin: 0; word-break: break-all; user-select: text; }
 th .head { border: 0; background: none; padding: 0 2px; font-weight: 600; }
 .facets { width: 300px; overflow: auto; border-left: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 2px; }
 .facets .row { align-items: center; justify-content: space-between; }
+.facets textarea { min-height: 220px; resize: vertical; background: var(--bg); color: inherit; border: 1px solid var(--line); border-radius: 4px; padding: 6px; font-family: Consolas, monospace; }
 .facets .value { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-color: transparent; }
 .menu { position: fixed; display: flex; flex-direction: column; min-width: 210px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px; z-index: 10; }
 .menu button { border: 0; text-align: left; }
@@ -75,13 +76,19 @@ th .head { border: 0; background: none; padding: 0 2px; font-weight: 600; }
 .answers h3 { margin: 0; font-size: 15px; }
 .answers table { width: 100%; }
 .answers td { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.right { margin-left: auto; display: flex; align-items: center; gap: 16px; }
-.case { color: var(--dim); }
+.right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.case { color: var(--dim); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeset { display: flex; align-items: center; gap: 4px; color: var(--dim); }
-.timeset select { color: var(--text); max-width: 190px; }
+.timeset select { color: var(--text); max-width: 150px; padding-inline: 4px; }
 /* A zone other than UTC must be hard to miss. */
 .timeset.other { color: var(--accent); }
 .timeset.other select { border-color: var(--accent); }
+/* One line down to about 1150px; the window title already names the app. */
+@media (max-width: 1320px) {
+  header > strong { display: none; }
+  header nav button { padding-inline: 5px; }
+  .case { max-width: 90px; }
+}
 .zone { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--accent); }
 .pane.answers { display: flex; }
 .answers { align-items: stretch; }

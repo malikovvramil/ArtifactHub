@@ -134,7 +134,7 @@ export function App() {
       <div className="stack">
         <div className={tab === "Case" ? "pane" : "pane off"}>
           <CaseScreen
-            folder={folder} setFolder={(f) => { setFolder(f); setOpened(0); }}
+            folder={folder} setFolder={(f) => { setFolder(f); setOpened(0); setPast([]); }}
             evidence={evidence} setEvidence={setEvidence}
             onError={setError} onOpened={loaded}
           />

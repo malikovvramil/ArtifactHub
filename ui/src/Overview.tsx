@@ -280,7 +280,7 @@ export function Overview({ onOpen, onError }: { onOpen: (source: string, filter:
       <nav className="list">
         <label className="check who">
           User
-          <select value={user} onChange={(e) => setUser(e.target.value)}>
+          <select value={user} onChange={(e) => { setUser(e.target.value); setRow(undefined); }}>
             <option value="">everyone</option>
             {users.map((u) => <option key={u}>{u}</option>)}
           </select>

@@ -28,7 +28,7 @@ pub enum Rule {
     },
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct Filter {
     pub text: String,
@@ -38,6 +38,9 @@ pub struct Filter {
     /// Time range in UTC, either end optional.
     pub from: String,
     pub to: String,
+    /// Leave out Windows' own files and the paths listed in `known`.
+    pub hide_known: bool,
+    pub known: Vec<String>,
 }
 
 impl Filter {
@@ -53,6 +56,8 @@ pub struct Page {
     pub total: i64,
     /// Columns a time range was applied to.
     pub time_columns: Vec<String>,
+    /// Matching rows left out as known-good.
+    pub hidden: i64,
 }
 
 struct Source {
@@ -233,7 +238,12 @@ fn prepare(case: &Case, name: &str, filter: &Filter) -> Result<Query> {
         true if name == "events" => vec!["ts_utc".to_string()],
         true => time_columns(case, &source)?,
     };
-    let (clause, values) = where_sql(&source, filter, &time_columns)?;
+    let (mut clause, mut values) = where_sql(&source, filter, &time_columns)?;
+    if filter.hide_known {
+        if let Some(keep) = crate::known::keep(case, name, &source.columns, &filter.known, &mut values)? {
+            clause = if clause.is_empty() { format!("WHERE {keep}") } else { format!("{clause} AND {keep}") };
+        }
+    }
     Ok(Query { source, clause, values, time_columns })
 }
 
@@ -272,6 +282,10 @@ fn count(case: &Case, query: &Query) -> Result<i64> {
 pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -> Result<Page> {
     let query = prepare(case, name, filter)?;
     let total = count(case, &query)?;
+    let hidden = match filter.hide_known {
+        true => count(case, &prepare(case, name, &Filter { hide_known: false, ..filter.clone() })?)? - total,
+        false => 0,
+    };
     let mut sql = format!("{} LIMIT {limit} OFFSET {offset}", select(&query, name, filter));
     let mut values = query.values.clone();
     if name == "content" {
@@ -287,7 +301,7 @@ pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -
     let width = query.source.columns.len();
     let rows = stmt.query_map(params_from_iter(&values), |r| (0..width).map(|i| r.get(i)).collect())?;
     let rows = rows.collect::<std::result::Result<_, _>>()?;
-    Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns })
+    Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns, hidden })
 }
 
 /// Write every row the filter matches to <case>/export; nothing is held in memory.

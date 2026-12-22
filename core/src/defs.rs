@@ -44,6 +44,9 @@ pub struct Tool {
     /// Load only the CSV files that `outputs` names.
     #[serde(default)]
     pub only_listed: bool,
+    /// Runs only when asked for by id; never ticked for the examiner.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 fn one() -> u8 {

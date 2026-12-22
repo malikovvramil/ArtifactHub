@@ -78,6 +78,16 @@ pub fn metadata(path: &Path) -> Result<Vec<(String, String)>> {
             add(&mut out, label, &format!("cannot be read: {e:#}"));
         }
     };
+    if head.starts_with(b"MZ") {
+        part("Signature", &|found| {
+            let checked = crate::signature::check(path);
+            add(found, "Signature", checked.status);
+            if !checked.signer.is_empty() {
+                add(found, "Signed by", &checked.signer);
+            }
+            Ok(())
+        });
+    }
     if is_picture(&head) {
         part("Image", &|found| {
             let dim = imagesize::size(path)?;
