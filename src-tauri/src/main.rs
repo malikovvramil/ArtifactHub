@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use artifacthub_core::{case::Case, engine, query, toolmgr};
+use artifacthub_core::{case::Case, correlate, engine, query, toolmgr};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -111,6 +111,16 @@ async fn export(app: State<'_, App>, name: String, filter: query::Filter) -> Ans
 }
 
 #[tauri::command]
+async fn profile(app: State<'_, App>, kind: String, value: String) -> Answer<correlate::Profile> {
+    with_case(app, move |case| Ok(correlate::profile(case, &kind, &value)?)).await
+}
+
+#[tauri::command]
+async fn programs(app: State<'_, App>) -> Answer<Vec<correlate::Program>> {
+    with_case(app, |case| Ok(correlate::programs(case)?)).await
+}
+
+#[tauri::command]
 async fn raw_row(app: State<'_, App>, event: i64) -> Answer<Vec<(String, Option<String>)>> {
     with_case(app, move |case| Ok(query::raw_row(case, event)?)).await
 }
@@ -158,7 +168,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, page, facets, search, export, raw_row, set_tag,
+            default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool
         ])
         .run(tauri::generate_context!())

@@ -1,5 +1,6 @@
 pub mod ad1;
 pub mod case;
+pub mod correlate;
 pub mod defs;
 pub mod engine;
 pub mod evidence;

@@ -1,4 +1,8 @@
 import { createContext } from "react";
+import type { Kind } from "./api";
 
 /** Look a value up in every table. */
 export const SearchEverywhere = createContext<(text: string) => void>(() => {});
+
+/** Open the correlation page for a file, program, user or other value. */
+export const Trace = createContext<(kind: Kind, value: string) => void>(() => {});

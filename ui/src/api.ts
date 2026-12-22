@@ -27,7 +27,14 @@ export const clean = (f: Filter): Filter => ({
   rule: cleanRule(f.rule) as Group,
 });
 
+export type Kind = "file" | "user" | "value";
+export type Link = { source: string; group: string; strength: "exact" | "name"; reason: string; rule: Rule; count: number };
+export type Profile = { kind: Kind; value: string; facts: [string, string][]; links: Link[] };
+export type Program = { name: string; sources: [string, number][]; last_run: string | null; users: string[] };
+
 export const api = {
+  profile: (kind: Kind, value: string) => invoke<Profile>("profile", { kind, value }),
+  programs: () => invoke<Program[]>("programs"),
   defaultCaseFolder: () => invoke<string>("default_case_folder"),
   openCase: (folder: string) => invoke<string>("open_case", { folder }),
   scan: (evidence: string) => invoke<Found[]>("scan", { evidence }),

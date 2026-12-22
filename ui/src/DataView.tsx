@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { api, type Filter, type Page } from "./api";
-import { SearchEverywhere } from "./context";
+import { SearchEverywhere, Trace } from "./context";
+import { traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
 
@@ -48,6 +49,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
   const [saved, setSaved] = useState("");
   const root = useRef<HTMLDivElement>(null);
   const search = useContext(SearchEverywhere);
+  const trace = useContext(Trace);
 
   useEffect(() => {
     if (initial) used.add(initial);
@@ -250,12 +252,16 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
         {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 220) }}>
+        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 250) }}>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
           <button disabled={!menu.value} onClick={() => where(menu.column, "contains", menu.value)}>Contains this</button>
           <button onClick={() => showValues(menu.column)}>All values in this column</button>
           <button disabled={!menu.value} onClick={() => search(menu.value)}>Find everywhere</button>
+          <button disabled={!traceAs(menu.column, menu.value)} onClick={() => {
+            const as = traceAs(menu.column, menu.value);
+            if (as) trace(as.kind, as.value);
+          }}>Trace across all tools</button>
           <button disabled={!menu.value} onClick={() => navigator.clipboard.writeText(menu.value)}>Copy</button>
         </div>
       )}

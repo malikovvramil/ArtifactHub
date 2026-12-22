@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
-import { api, type Filter } from "./api";
+import { api, type Filter, type Kind } from "./api";
 import { CaseScreen } from "./Case";
-import { SearchEverywhere } from "./context";
+import { SearchEverywhere, Trace } from "./context";
+import { Entity, type Target } from "./Entity";
+import { Programs } from "./Programs";
 import { forgetViews } from "./DataView";
 import { Overview } from "./Overview";
 import { Search } from "./Search";
 import { Tables } from "./Tables";
 import { Timeline } from "./Timeline";
 
-const TABS = ["Case", "Overview", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
+const TABS = ["Case", "Overview", "Programs", "Trace", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
 type Tab = (typeof TABS)[number];
 type Jump = { id: number; source: string; initial: Partial<Filter> };
 
@@ -24,6 +26,7 @@ export function App() {
   const [gui, setGui] = useState<string[]>([]);
   const [jumps, setJumps] = useState<Partial<Record<Tab, Jump>>>({});
   const [request, setRequest] = useState<{ id: number; text: string }>();
+  const [target, setTarget] = useState<Target>();
 
   const show = (next: Tab) => {
     if (next === tab) return;
@@ -48,12 +51,17 @@ export function App() {
     setRequest({ id: Date.now(), text });
     show("Search");
   };
+  const trace = (kind: Kind, value: string) => {
+    setTarget({ id: Date.now(), kind, value });
+    show("Trace");
+  };
   const loaded = () => {
     forgetViews();
     localStorage.setItem("caseFolder", folder);
     setOpened((n) => n + 1);
     setJumps({});
     setRequest(undefined);
+    setTarget(undefined);
     setPast([]);
     setVisited(new Set<Tab>(["Case", "Overview"]));
     setTab("Overview");
@@ -89,6 +97,7 @@ export function App() {
 
   return (
     <SearchEverywhere.Provider value={everywhere}>
+    <Trace.Provider value={trace}>
       <header>
         <strong>ArtifactHub</strong>
         <button disabled={past.length === 0} title="Alt+Left" onClick={back}>← Back</button>
@@ -113,6 +122,8 @@ export function App() {
           />
         </div>
         {pane("Overview", "", <Overview onOpen={open} onError={setError} />)}
+        {pane("Programs", "", <Programs onError={setError} />)}
+        {pane("Trace", "", <Entity target={target} onOpen={open} onError={setError} />)}
         {pane("Search", "", <Search active={tab === "Search"} request={request} onOpen={open} onError={setError} />)}
         {pane("Timeline", `${jumps.Timeline?.id}`, <Timeline initial={jumps.Timeline?.initial} onError={setError} />)}
         {pane("Artifacts", `${table?.id}`, <Tables open={table?.source} initial={table?.initial} onError={setError} />)}
@@ -128,6 +139,7 @@ export function App() {
           </section>
         </div>
       </div>
+    </Trace.Provider>
     </SearchEverywhere.Provider>
   );
 }

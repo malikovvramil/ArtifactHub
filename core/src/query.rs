@@ -11,7 +11,7 @@ const MAX_DEPTH: usize = 5;
 /// Columns of the timeline, in screen order.
 const EVENT_COLUMNS: [&str; 9] = ["id", "ts_utc", "artifact", "event_type", "description", "path", "user_name", "tag", "note"];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Rule {
     Group {
