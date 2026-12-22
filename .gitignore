@@ -3,6 +3,8 @@ node_modules/
 ui/dist/
 tools/
 hashsets/
+vt.key
+vt_cache.json
 cases/
 __pycache__/
 .pytest_cache/

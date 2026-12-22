@@ -18,6 +18,7 @@ const NAMES: Record<string, string> = {
   hidden_content: "Hidden and disguised files",
   file_hashes: "Signatures and known hashes",
   online_hashes: "Online hash lookup (CIRCL)",
+  virustotal: "VirusTotal",
   registry_log_changes: "Registry: changed by transaction logs",
   skype_messages: "Skype messages",
   skype_contacts: "Skype contacts",

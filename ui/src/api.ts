@@ -45,7 +45,16 @@ export type Archive = { format: string; entries: ArchiveEntry[]; encrypted: bool
 
 export type Finding = { severity: "high" | "medium" | "low"; reason: string; kind: string; offset: number | null; length: number; preview: string };
 
+export type VtReport = { result: "detected" | "not detected" | "unknown"; detections: number; engines: number; name: string; scanned: number };
+
 export const api = {
+  vtHasKey: () => invoke<boolean>("vt_has_key"),
+  vtSetKey: (key: string) => invoke<void>("vt_set_key", { key }),
+  vtForgetKey: () => invoke<void>("vt_forget_key"),
+  // Path and SHA-256 of the unsigned files not asked about yet.
+  vtPending: () => invoke<[string, string][]>("vt_pending"),
+  vtCheck: (sha256: string) => invoke<VtReport>("vt_check", { sha256 }),
+  vtFile: (path: string) => invoke<[string, VtReport]>("vt_file", { path }),
   fileInspect: (path: string) => invoke<Finding[]>("file_inspect", { path }),
   fileCarve: (path: string, offset: number) => invoke<string>("file_carve", { path, offset }),
   // null: not a document format whose text can be read.

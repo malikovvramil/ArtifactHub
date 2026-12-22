@@ -20,3 +20,4 @@ pub mod query;
 pub mod signature;
 pub mod skype;
 pub mod toolmgr;
+pub mod virustotal;

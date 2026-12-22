@@ -6,6 +6,8 @@ import { filePath, traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
 import { addKnown, knownRules, setKnown, useKnown } from "./known";
+import { useVt } from "./vt";
+import { VirusTotal } from "./VirusTotal";
 
 const SIZES = [100, 200, 500, 1000, 5000];
 
@@ -65,7 +67,11 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const time = useTime();
   const known = useKnown();
   // These are always shown whole (see known.rs), so nothing offers to hide in them.
-  const judged = !/^(hidden_content$|file_hashes$|online_hashes$|lecmd|jlecmd)/.test(source);
+  const judged = !/^(hidden_content$|file_hashes$|online_hashes$|virustotal$|lecmd|jlecmd)/.test(source);
+  const [vt, setVt] = useState<{ file?: string }>();
+  const answered = useVt().done;
+  // New answers change what this table holds.
+  const fed = source === "virustotal" ? answered : 0;
   const [listed, setListed] = useState<string>();
   const [applied, setApplied] = useState({ extra, known });
   // Other rows are hidden now, so the page, counts and export note no longer hold.
@@ -119,7 +125,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       current = false;
       clearTimeout(timer);
     };
-  }, [source, filter, extra, known, offset, size, version]);
+  }, [source, filter, extra, known, offset, size, version, fed]);
 
   // Esc closes what is open; Ctrl+F goes to the search box of the view on screen.
   useEffect(() => {
@@ -131,6 +137,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         setChoosing(false);
         setListed(undefined);
         setSelected(undefined);
+        setVt(undefined);
       } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         root.current.querySelector<HTMLInputElement>(".search")?.focus();
@@ -195,6 +202,9 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           <button aria-expanded={choosing} onClick={() => setChoosing(!choosing)}>Columns</button>
           <button disabled={!total} onClick={exportAll}>Export CSV</button>
           {toolbar}
+          {/^(files|file_hashes|virustotal)$/.test(source) && (
+            <button aria-expanded={!!vt} onClick={() => setVt(vt ? undefined : {})}>VirusTotal</button>
+          )}
           {judged && <>
           <label className="check" title="Leaves out Windows' own component folders and the paths you listed. Nothing is deleted.">
             <input type="checkbox" checked={known.on} onChange={(e) => setKnown({ ...known, on: e.target.checked })} />
@@ -283,6 +293,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             ))}
           </div>
         )}
+        {vt && <VirusTotal key={vt.file ?? ""} file={vt.file} onClose={() => setVt(undefined)} />}
         {listed !== undefined && (
           <div className="facets">
             <div className="row">
@@ -342,6 +353,9 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       {menu && (
         <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 390)) }}>
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
+          <button disabled={!menu.file} title="Sends the file's SHA-256 only" onClick={() => menu.file && setVt({ file: menu.file })}>
+            Check on VirusTotal
+          </button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
           <button disabled={!menu.value} onClick={() => where(menu.column, "contains", menu.value)}>Contains this</button>

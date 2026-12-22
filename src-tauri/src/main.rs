@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, case::Case, correlate, docs, engine, hidden, hive, query, toolmgr};
+use artifacthub_core::{archive, case::Case, correlate, docs, engine, hidden, hive, query, toolmgr, virustotal};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -90,6 +90,45 @@ async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Ve
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+fn vt_has_key() -> bool {
+    virustotal::has_key()
+}
+
+#[tauri::command]
+fn vt_set_key(key: String) -> Answer<()> {
+    virustotal::save_key(&key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn vt_forget_key() -> Answer<()> {
+    virustotal::forget_key().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vt_pending(app: State<'_, App>) -> Answer<Vec<(String, String)>> {
+    with_case(app, |case| Ok(virustotal::pending(case)?)).await
+}
+
+#[tauri::command]
+async fn vt_check(app: State<'_, App>, sha256: String) -> Answer<virustotal::Report> {
+    // The wait for the request limit happens without holding the case, so the app stays usable.
+    let asked = sha256.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || virustotal::lookup(&asked).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    let kept = report.clone();
+    with_case(app, move |case| Ok(virustotal::record(case, &sha256, &kept)?)).await?;
+    Ok(report)
+}
+
+#[tauri::command]
+async fn vt_file(app: State<'_, App>, path: String) -> Answer<(String, virustotal::Report)> {
+    let sha256 = with_file(app.clone(), path, |_, file| Ok(virustotal::sha256(&file.local)?)).await?;
+    let report = vt_check(app, sha256.clone()).await?;
+    Ok((sha256, report))
 }
 
 #[tauri::command]
@@ -267,7 +306,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_case_folder, open_case, scan, run, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
-            file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve
+            file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
+            vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type Filter, type Rule } from "./api";
 import { DataView } from "./DataView";
 import { label } from "./labels";
+import { useVt } from "./vt";
 
 // Slack space, directory indexes and the empty 8.3 short-name twins of long names.
 const TIDY: Rule[] = [
@@ -16,11 +17,13 @@ export function Tables({ fixed, open, initial, onError }: Props) {
   const [list, setList] = useState<[string, number][]>([]);
   const [name, setName] = useState(fixed ?? open ?? "");
   const [find, setFind] = useState("");
+  // The VirusTotal table appears with its first answer.
+  const asked = Math.min(useVt().done, 1);
   const [tidy, setTidy] = useState(() => localStorage.getItem("tidyFiles") !== "false");
 
   useEffect(() => {
     if (!fixed) api.tables().then(setList, (e) => onError(String(e)));
-  }, []);
+  }, [asked]);
 
   const wanted = find.trim().toLowerCase();
   const visible = list

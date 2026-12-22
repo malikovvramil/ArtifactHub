@@ -29,4 +29,11 @@ databases (`.db`) or text lists of SHA-1 / SHA-256 values (`.txt`, `.csv`).
 program, and nothing else, to [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/),
 whose data is licensed CC-BY.
 
+VirusTotal is separate and needs your own API key, entered in the app (the
+"VirusTotal" button on the Files and signature tables). The key is kept encrypted
+for your Windows account in `vt.key`, which Git ignores. Only SHA-256 values are
+sent, never files. The batch asks about programs without a valid signature, at the
+free key's pace of four a minute; right-click any file to ask about it alone. A
+free key may not be used for business work.
+
 A listed hash means the file is known, not that it is safe.

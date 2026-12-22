@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, listen, pick, type Found } from "./api";
+import { stopVt } from "./vt";
 
 type Props = {
   folder: string;
@@ -27,6 +28,8 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
   const work = async (task: () => Promise<void>) => {
     setBusy(true);
     onError("");
+    // Its list belongs to the case as it was.
+    stopVt();
     try {
       await task();
     } catch (e) {
