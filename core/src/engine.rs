@@ -91,6 +91,8 @@ struct Launch<'a> {
     root: PathBuf,
     target: PathBuf,
     number: usize,
+    /// Set when the run reads one file from a user's profile.
+    user: Option<String>,
 }
 
 struct Finished<'a> {
@@ -101,6 +103,7 @@ struct Finished<'a> {
     started: String,
     outcome: Result<i32>,
     seconds: f32,
+    user: Option<String>,
 }
 
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
@@ -147,13 +150,13 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
                 copies.push((item, dest));
             }
         }
-        let targets: Vec<PathBuf> = if tool.mode == "dir" {
-            vec![root.clone()]
+        let targets: Vec<(PathBuf, Option<String>)> = if tool.mode == "dir" {
+            vec![(root.clone(), None)]
         } else {
-            selected.iter().map(|i| root.join(safe_relpath(&i.path))).collect()
+            selected.iter().map(|i| (root.join(safe_relpath(&i.path)), ingest::user_of_path(&i.path))).collect()
         };
-        for (number, target) in targets.into_iter().enumerate() {
-            launches.push(Launch { tool, info, root: root.clone(), target, number: number + 1 });
+        for (number, (target, user)) in targets.into_iter().enumerate() {
+            launches.push(Launch { tool, info, root: root.clone(), target, number: number + 1, user });
         }
     }
 
@@ -211,6 +214,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     let step = Instant::now();
     progress("Building timeline");
     ingest::relativise_sources(case)?;
+    ingest::attribute_users(case)?;
     ingest::build_events(case, &load_all()?)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
@@ -253,10 +257,11 @@ fn utc_text(time: SystemTime) -> String {
 }
 
 fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
-    let Launch { tool, info, root, target, number } = launch;
+    let Launch { tool, info, root, target, number, user } = launch;
     let out = case_folder.join("output").join(&tool.id).join(number.to_string());
     let tooldir = info.path.parent().unwrap_or(Path::new("."));
-    let values = [("{input}", &target), ("{out}", &out), ("{root}", &root)];
+    let input_dir = target.parent().unwrap_or(&root).to_path_buf();
+    let values = [("{input}", &target), ("{input_dir}", &input_dir), ("{out}", &out), ("{root}", &root)];
     let args: Vec<String> = tool
         .args
         .iter()
@@ -269,7 +274,7 @@ fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
     let started = utc_text(SystemTime::now());
     let clock = Instant::now();
     let outcome = execute(&info.path, &args, &out);
-    Finished { tool, sha256: info.sha256.clone(), command, out, started, outcome, seconds: clock.elapsed().as_secs_f32() }
+    Finished { tool, sha256: info.sha256.clone(), command, out, started, outcome, seconds: clock.elapsed().as_secs_f32(), user }
 }
 
 fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
@@ -314,7 +319,9 @@ fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
     let log = done.out.join("tool.log");
     let job = record(case, tool, &done.sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
     for csv in csvs {
-        if let Err(error) = ingest::load_csv(case, &job, tool, &csv) {
+        // Some tools only say whose data it is in the output file name.
+        let user = ingest::user_of_output(&csv).or_else(|| done.user.clone());
+        if let Err(error) = ingest::load_csv(case, &job, tool, &csv, user.as_deref()) {
             let name = csv.file_name().unwrap_or_default().to_string_lossy();
             progress(&format!("{}: could not load {name}: {error}", tool.name));
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;

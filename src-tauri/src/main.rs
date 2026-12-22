@@ -88,7 +88,7 @@ async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Ve
 
 #[tauri::command]
 async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
-    with_case(app, move |case| Ok(query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 1000))?)).await
+    with_case(app, move |case| Ok(query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 5000))?)).await
 }
 
 #[tauri::command]
@@ -97,8 +97,17 @@ async fn facets(app: State<'_, App>, name: String, column: String, filter: query
 }
 
 #[tauri::command]
-async fn search(app: State<'_, App>, text: String) -> Answer<Vec<(String, i64)>> {
-    with_case(app, move |case| Ok(query::search(case, &text)?)).await
+async fn search(app: State<'_, App>, filter: query::Filter) -> Answer<Vec<(String, i64)>> {
+    with_case(app, move |case| Ok(query::search(case, &filter)?)).await
+}
+
+#[tauri::command]
+async fn export(app: State<'_, App>, name: String, filter: query::Filter) -> Answer<(String, u64)> {
+    with_case(app, move |case| {
+        let (path, rows) = query::export(case, &name, &filter)?;
+        Ok((path.to_string_lossy().into_owned(), rows))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -149,7 +158,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, page, facets, search, raw_row, set_tag,
+            default_case_folder, open_case, scan, run, page, facets, search, export, raw_row, set_tag,
             tables, report, gui_tools, open_tool
         ])
         .run(tauri::generate_context!())

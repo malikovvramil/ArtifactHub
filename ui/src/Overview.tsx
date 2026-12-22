@@ -1,12 +1,33 @@
 import { useEffect, useState } from "react";
-import { api, type Condition, type Filter, type Page } from "./api";
+import { api, type Filter, type Page, type Rule } from "./api";
+import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
+import { label } from "./labels";
 
 /** One ready-made answer: a table, the columns that matter and an optional filter. */
-type Card = { title: string; source: string; columns: string[]; where?: Condition[]; sort?: string };
+type Card = {
+  title: string;
+  source: string;
+  columns?: string[];
+  where?: Rule[];
+  sort?: string;
+  /** Event logs name the user in different fields, so look everywhere. */
+  userAnywhere?: boolean;
+};
 type Question = { title: string; note: string; cards: Card[] };
 
-const is = (column: string, op: string, value = ""): Condition => ({ column, op, value });
+const is = (column: string, op: string, value = ""): Rule => ({ column, op, value });
+const all = (...items: Rule[]): Rule => ({ any: false, items });
+const any = (...items: Rule[]): Rule => ({ any: true, items });
+
+const events = (title: string, ids: string, channel: string, more: Rule[] = []): Card => ({
+  title,
+  source: "evtxecmd_evtx",
+  sort: "TimeCreated",
+  userAnywhere: true,
+  columns: ["TimeCreated", "EventId", "MapDescription", "PayloadData1", "PayloadData2", "UserName", "RemoteHost"],
+  where: [is("Channel", "contains", channel), is("EventId", "is one of", ids), ...more],
+});
 
 const QUESTIONS: Question[] = [
   {
@@ -17,43 +38,64 @@ const QUESTIONS: Question[] = [
       where: [
         is("Category", "is", "System Info"),
         is("ValueName", "is one of",
-          "ComputerName|ProductName|EditionID|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|LastLoggedOnUser|LastUsedUsername"),
+          "ComputerName|ProductName|EditionID|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|IPAddress|LastLoggedOnUser|LastUsedUsername"),
       ],
     }],
   },
   {
     title: "Users and logons",
-    note: "Accounts from SAM. A login count covers local sign-ins only.",
-    cards: [{
-      title: "Accounts", source: "recmd_registry_useraccounts", sort: "LastLoginTime",
-      columns: ["UserName", "UserId", "TotalLoginCount", "LastLoginTime", "CreatedOn", "PasswordHint", "Groups"],
-    }],
+    note: "Accounts come from SAM, logons from the Security log, which only keeps recent events.",
+    cards: [
+      { title: "Accounts", source: "recmd_registry_useraccounts", sort: "LastLoginTime",
+        columns: ["UserName", "UserId", "TotalLoginCount", "LastLoginTime", "CreatedOn", "PasswordHint", "Groups"] },
+      events("Sign-ins at the computer or by Remote Desktop", "4624", "Security",
+        [is("PayloadData2", "is one of", "LogonType 2|LogonType 7|LogonType 10|LogonType 11")]),
+      events("Sign-ins over the network", "4624", "Security", [is("PayloadData2", "is", "LogonType 3")]),
+      events("Failed sign-ins", "4625", "Security"),
+      events("Accounts created, changed or deleted", "4720|4722|4724|4725|4726|4732|4733", "Security"),
+      events("Sessions (local and Remote Desktop)", "21|23|24|25", "TerminalServices-LocalSessionManager"),
+    ],
   },
   {
     title: "Programs run",
-    note: "UserAssist is per user and covers programs started from the desktop. Prefetch shows that an executable ran, not who ran it.",
+    note: "These sources prove different things. UserAssist and BAM name the user. Prefetch proves a run. Shimcache and Amcache mostly prove the file was there.",
     cards: [
       { title: "UserAssist", source: "recmd_registry_userassist", sort: "LastExecuted",
-        columns: ["ProgramName", "RunCounter", "LastExecuted", "BatchKeyPath"], where: [is("LastExecuted", "is not empty")] },
+        columns: ["ProgramName", "RunCounter", "LastExecuted"], where: [is("LastExecuted", "is not empty")] },
       { title: "Prefetch", source: "pecmd_prefetch", sort: "LastRun", columns: ["ExecutableName", "RunCount", "LastRun"] },
+      { title: "Background activity (BAM)", source: "recmd_registry_bamdam", sort: "ExecutionTime", columns: ["Program", "ExecutionTime"] },
+      { title: "Amcache", source: "amcacheparser_amcache_unassociatedfileentries", sort: "FileKeyLastWriteTimestamp",
+        columns: ["FileKeyLastWriteTimestamp", "FullPath", "SHA1"] },
+      { title: "Shimcache", source: "appcompatcacheparser_shimcache", sort: "LastModifiedTimeUTC", columns: ["LastModifiedTimeUTC", "Path", "Executed"] },
+      { title: "Data sent per program", source: "srum_network_usage", sort: "BytesSent",
+        columns: ["ExeInfo", "UserName", "BytesSent", "BytesReceived", "Timestamp"] },
+      { ...events("PowerShell script blocks", "4104", "PowerShell"), columns: ["TimeCreated", "PayloadData1", "PayloadData2"] },
     ],
   },
   {
     title: "Files opened and deleted",
-    note: "Recent documents and the Recycle Bin. An entry proves the name was recorded, not what the file contained.",
+    note: "An entry proves a name was recorded, not what the file contained.",
     cards: [
       { title: "Recent documents", source: "recmd_registry_recentdocs", sort: "OpenedOn", columns: ["TargetName", "OpenedOn", "Extension"] },
-      { title: "Deleted to Recycle Bin", source: "rbcmd_recyclebin", sort: "DeletedOn", columns: ["FileName", "FileSize", "DeletedOn", "SourceName"] },
+      { title: "Open and Save windows", source: "recmd_registry_opensavepidlmru", sort: "OpenedOn", columns: ["AbsolutePath", "OpenedOn"] },
+      { title: "Shortcut files", source: "lecmd_lnk", sort: "SourceModified", columns: ["LocalPath", "NetworkPath", "SourceModified", "SourceFile"] },
+      { title: "Jump lists", source: "jlecmd_automatic", sort: "LastModified", columns: ["Path", "LastModified", "AppIdDescription"] },
+      { title: "Folders opened", source: "sbecmd_shellbags", sort: "LastInteracted", columns: ["AbsolutePath", "LastInteracted", "LastWriteTime"] },
+      { title: "Deleted to Recycle Bin", source: "rbcmd_recyclebin", sort: "DeletedOn", columns: ["FileName", "FileSize", "DeletedOn"] },
+      { title: "Deleted files still listed in the MFT", source: "mftecmd_mft", sort: "LastModified0x10",
+        columns: ["FileName", "ParentPath", "FileSize", "Created0x10", "LastModified0x10"],
+        where: [is("InUse", "is", "False"), is("IsDirectory", "is", "False")] },
     ],
   },
   {
     title: "Web",
-    note: "Browser databases. A visit can also come from a redirect.",
+    note: "Browser databases. A visit can also come from a redirect. Internet Explorer history (WebCacheV01.dat) is not parsed yet.",
     cards: [
       { title: "Chrome and Edge history", source: "sqlecmd_chromiumbrowser_historyvisits", sort: "VisitTime (UTC)", columns: ["VisitTime (UTC)", "URLTitle", "URL"] },
       { title: "Firefox history", source: "sqlecmd_firefox_history", sort: "LastVisitDate", columns: ["LastVisitDate", "Title", "URL"] },
-      { title: "Searches", source: "sqlecmd_chromiumbrowser_keywordsearches", sort: "LastVisitTime", columns: ["LastVisitTime", "KeywordSearchTerm"] },
-      { title: "Downloads", source: "sqlecmd_chromiumbrowser_downloads", sort: "StartTime", columns: ["StartTime", "TargetPath", "TabURL"] },
+      { title: "Searches in Chrome and Edge", source: "sqlecmd_chromiumbrowser_keywordsearches", sort: "LastVisitTime", columns: ["LastVisitTime", "KeywordSearchTerm"] },
+      { title: "Downloads in Chrome and Edge", source: "sqlecmd_chromiumbrowser_downloads", sort: "StartTime", columns: ["StartTime", "TargetPath", "TabURL"] },
+      { title: "Downloads in Firefox", source: "sqlecmd_firefox_downloads_placesdb", sort: "DateAdded", columns: ["DateAdded", "URL", "Content"] },
       { title: "Typed in Internet Explorer", source: "recmd_registry_typedurls", columns: ["Url", "Timestamp"] },
     ],
   },
@@ -62,60 +104,107 @@ const QUESTIONS: Question[] = [
     note: "Times named LOCAL are in the computer's time zone.",
     cards: [
       { title: "USB devices", source: "recmd_registry_usb", columns: ["DeviceDesc", "FriendlyName", "SerialNumber", "FirstInstalled", "LastConnected"] },
+      { title: "Disks", source: "recmd_registry_scsi", columns: ["Title", "Manufacturer", "SerialNumber", "LastConnected"] },
+      { title: "Volume names", source: "recmd_registry_volumeinfocache", columns: ["DriveName", "VolumeLabel", "Timestamp"] },
       { title: "Known networks", source: "recmd_registry_knownnetworks", columns: ["NetworkName", "FirstConnectLOCAL", "LastConnectedLOCAL", "GatewayMacAddress"] },
+      { title: "Network connections (SRUM)", source: "srumecmd_networkconnections_output", sort: "ConnectStartTime",
+        columns: ["ProfileName", "InterfaceType", "ConnectStartTime", "ConnectedTime"] },
     ],
   },
   {
     title: "Starts automatically",
     note: "Places that run without the user. Being listed here is normal for most software.",
     cards: [
-      { title: "Run keys and other autoruns", source: "recmd_registry", columns: ["Description", "ValueName", "ValueData"], where: [is("Category", "is", "Autoruns"), is("Description", "does not contain", "TaskCache")] },
+      { title: "Run keys and other autoruns", source: "recmd_registry", columns: ["Description", "ValueName", "ValueData"],
+        where: [is("Category", "is", "Autoruns"), is("Description", "does not contain", "TaskCache")] },
       { title: "Scheduled tasks with a command", source: "recmd_registry_taskcache", sort: "LastStart", columns: ["Path", "Command", "Arguments", "LastStart"], where: [is("Command", "is not empty")] },
       { title: "Services outside System32", source: "recmd_registry_services", columns: ["Name", "ImagePath", "StartMode"], where: [is("ImagePath", "is not empty"), is("ImagePath", "does not contain", "system32")] },
+      events("Services installed", "7045", "System"),
+    ],
+  },
+  {
+    title: "Cleared logs and time changes",
+    note: "Ordinary time synchronisation also writes event 4616.",
+    cards: [
+      { title: "Event log cleared", source: "evtxecmd_evtx", sort: "TimeCreated", userAnywhere: true,
+        columns: ["TimeCreated", "Channel", "EventId", "UserName"],
+        where: [any(all(is("Channel", "is", "Security"), is("EventId", "is", "1102")), all(is("Channel", "is", "System"), is("EventId", "is", "104")))] },
+      events("System time changed", "4616", "Security"),
     ],
   },
   {
     title: "Installed programs",
-    note: "From the Uninstall keys. Portable programs do not appear here.",
-    cards: [{ title: "Programs", source: "recmd_registry_uninstall", sort: "InstallDate", columns: ["DisplayName", "DisplayVersion", "Publisher", "InstallDate"] }],
+    note: "Portable programs do not appear here.",
+    cards: [
+      { title: "Programs", source: "recmd_registry_uninstall", sort: "InstallDate", columns: ["DisplayName", "DisplayVersion", "Publisher", "InstallDate"] },
+      { title: "Store apps", source: "recmd_registry_windowsapp", sort: "InstallTime", columns: ["DisplayName", "KeyName", "InstallTime"] },
+    ],
   },
 ];
 
 const ROWS = 12;
-const filterOf = (card: Card): Filter => ({
-  ...EMPTY,
-  rule: { any: false, items: card.where ?? [] },
-  sort: card.sort ?? "",
-  descending: true,
-});
 
-type OpenFn = (source: string, filter: Filter) => void;
+/** The card's filter, narrowed to one user; null when the table does not say who. */
+function filterOf(card: Card, user: string, columns: string[]): Filter | null {
+  const items = [...(card.where ?? [])];
+  if (user) {
+    if (card.userAnywhere) items.push(is("", "contains", user));
+    else if (columns.includes("User")) items.push(is("User", "is", user));
+    else if (columns.includes("UserName")) items.push(is("UserName", "contains", user));
+    else return null;
+  }
+  return { ...EMPTY, rule: { any: false, items }, sort: card.sort ?? "", descending: true };
+}
 
-function CardView({ card, onOpen }: { card: Card; onOpen: OpenFn }) {
-  const [data, setData] = useState<Page>();
+type Props = { card: Card; user: string; onOpen: (source: string, filter: Filter) => void; onSelect: (row: Entry[]) => void };
+
+function CardView({ card, user, onOpen, onSelect }: Props) {
+  const [data, setData] = useState<Page | null>();
+  const [filter, setFilter] = useState<Filter>();
   const [error, setError] = useState("");
+
   useEffect(() => {
-    api.page(card.source, filterOf(card), 0, 200).then(setData, (e) => setError(String(e)));
-  }, []);
+    let current = true;
+    setData(undefined);
+    setError("");
+    (async () => {
+      const columns = user ? (await api.page(card.source, EMPTY, 0, 1)).columns : [];
+      const wanted = filterOf(card, user, columns);
+      const page = wanted && (await api.page(card.source, wanted, 0, 200));
+      if (!current) return;
+      setFilter(wanted ?? undefined);
+      setData(page);
+    })().catch((e) => current && setError(String(e)));
+    return () => void (current = false);
+  }, [user]);
 
   if (error) return <p className="error">{card.title}: {error}</p>;
-  if (!data) return <p role="status">{card.title}: loading…</p>;
-  const at = card.columns.filter((c) => data.columns.includes(c)).map((c) => [c, data.columns.indexOf(c)] as const);
+  if (data === undefined) return <p role="status">{card.title}: loading…</p>;
+  if (data === null || !filter) return <p className="note">{card.title}: does not say which user.</p>;
+
+  const named = (card.columns ?? []).filter((c) => data.columns.includes(c));
+  const chosen = named.length ? named : data.columns.slice(0, 6);
+  const listed = [...new Set([...(data.columns.includes("User") ? ["User"] : []), ...chosen])].map((c) => [c, data.columns.indexOf(c)] as const);
+  const at = data.rows.length ? listed.filter(([, i]) => data.rows.some((r) => r[i])) : listed;
   // The registry often records the same value in several keys.
   const unique = [...new Map(data.rows.map((r) => [at.map(([, i]) => r[i]).join("\u0000"), r])).values()];
+  const pick = (row: (string | null)[]) => onSelect(data.columns.map((c, i) => [c, row[i]]));
 
   return (
     <div>
       <div className="row">
         <h3>{card.title}</h3>
-        <button onClick={() => onOpen(card.source, filterOf(card))}>Open all {data.total.toLocaleString()}</button>
+        <button onClick={() => onOpen(card.source, filter)}>Open all {data.total.toLocaleString()}</button>
+        <span className="note" title={card.source}>{label(card.source)}</span>
       </div>
       {unique.length === 0 ? <p className="note">Nothing found.</p> : (
         <table>
           <thead><tr>{at.map(([c]) => <th key={c}>{c}</th>)}</tr></thead>
           <tbody>
             {unique.slice(0, ROWS).map((row, r) => (
-              <tr key={r}>{at.map(([c, i]) => <td key={c} title={row[i] ?? ""}>{row[i]}</td>)}</tr>
+              <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
+                {at.map(([c, i]) => <td key={c} title={row[i] ?? ""}>{row[i]}</td>)}
+              </tr>
             ))}
           </tbody>
         </table>
@@ -124,27 +213,64 @@ function CardView({ card, onOpen }: { card: Card; onOpen: OpenFn }) {
   );
 }
 
-export function Overview({ onOpen, onError }: { onOpen: OpenFn; onError: (s: string) => void }) {
+export function Overview({ onOpen, onError }: { onOpen: (source: string, filter: Filter) => void; onError: (s: string) => void }) {
   const [tables, setTables] = useState<Set<string>>();
+  const [users, setUsers] = useState<string[]>([]);
+  const [user, setUser] = useState("");
   const [chosen, setChosen] = useState(0);
+  const [row, setRow] = useState<Entry[]>();
+  // Questions already looked at stay loaded, with their scroll position.
+  const [visited, setVisited] = useState(new Set([0]));
+
   useEffect(() => {
-    api.tables().then((list) => setTables(new Set(list.map(([t]) => t))), (e) => onError(String(e)));
+    api.tables().then((list) => {
+      setTables(new Set(list.map(([t]) => t)));
+      if (list.some(([t]) => t === "recmd_registry_profilelist")) {
+        api.facets("recmd_registry_profilelist", "User", EMPTY).then(
+          (values) => setUsers(values.map(([v]) => v).filter(Boolean).sort()),
+          () => setUsers([]),
+        );
+      }
+    }, (e) => onError(String(e)));
   }, []);
 
-  const question = QUESTIONS[chosen];
-  const cards = question.cards.filter((c) => tables?.has(c.source));
+  const go = (i: number) => {
+    setChosen(i);
+    setRow(undefined);
+    setVisited(new Set([...visited, i]));
+  };
+
   return (
     <section className="split">
       <nav className="list">
+        <label className="check who">
+          User
+          <select value={user} onChange={(e) => setUser(e.target.value)}>
+            <option value="">everyone</option>
+            {users.map((u) => <option key={u}>{u}</option>)}
+          </select>
+        </label>
         {QUESTIONS.map((q, i) => (
-          <button key={q.title} className={i === chosen ? "selected" : undefined} onClick={() => setChosen(i)}>{q.title}</button>
+          <button key={q.title} className={i === chosen ? "selected" : undefined} onClick={() => go(i)}>{q.title}</button>
         ))}
       </nav>
-      <div className="page answers">
-        <p className="note">{question.note}</p>
-        {tables && cards.length === 0 && <p>No data for this. Run the parsers on the Case screen, or the evidence has no such artifact.</p>}
-        {cards.map((c) => <CardView key={c.title} card={c} onOpen={onOpen} />)}
+      <div className="stack">
+        {tables && QUESTIONS.map((question, i) => {
+          if (!visited.has(i)) return null;
+          const cards = question.cards.filter((c) => tables.has(c.source));
+          const missing = question.cards.filter((c) => !tables.has(c.source));
+          return (
+            <div key={question.title} className={i === chosen ? "pane answers page" : "pane answers page off"}>
+              <p className="note">{question.note}</p>
+              {cards.map((c) => <CardView key={c.title} card={c} user={user} onOpen={onOpen} onSelect={setRow} />)}
+              {missing.length > 0 && (
+                <p className="note">Not in this evidence, or not parsed: {missing.map((c) => c.title).join(", ")}.</p>
+              )}
+            </div>
+          );
+        })}
       </div>
+      {row && <Detail entries={row} onClose={() => setRow(undefined)} />}
     </section>
   );
 }

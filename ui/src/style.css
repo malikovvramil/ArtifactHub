@@ -20,9 +20,11 @@ button:disabled { cursor: default; opacity: 0.45; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 button.selected, header nav button.selected { border-color: var(--accent); color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.fill, .page, .split, .main { flex: 1; min-height: 0; }
-.fill { display: flex; flex-direction: column; }
-.fill[hidden] { display: none; }
+.page, .split, .main, .stack { flex: 1; min-height: 0; }
+/* Hidden with visibility, not display, so scroll positions are kept. */
+.stack { position: relative; min-width: 0; }
+.pane { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.pane.off { visibility: hidden; }
 .page { overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; align-items: flex-start; }
 .page label { display: flex; flex-direction: column; gap: 4px; width: min(860px, 100%); }
 .row { display: flex; gap: 6px; }
@@ -73,3 +75,17 @@ th .head { border: 0; background: none; padding: 0 2px; font-weight: 600; }
 .answers h3 { margin: 0; font-size: 15px; }
 .answers table { width: 100%; }
 .answers td { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.case { margin-left: auto; color: var(--dim); }
+.pane.answers { display: flex; }
+.answers { align-items: stretch; }
+.answers > * { flex-shrink: 0; }
+.answers tbody tr:hover { background: var(--panel); }
+.row input.time { flex: 0 1 200px; min-width: 150px; }
+input[aria-invalid="true"] { border-color: light-dark(#a4161a, #ff8a8a); }
+.full { flex-basis: 100%; margin: 0; }
+.list input { width: calc(100% - 12px); margin: 6px; }
+.who { padding: 6px 10px; }
+.who select { flex: 1; min-width: 0; }
+.actions { margin-top: 2px; }
+.actions button { padding: 0 8px; font-size: 12px; color: var(--dim); }
+aside { flex-shrink: 0; }

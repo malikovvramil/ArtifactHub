@@ -64,8 +64,10 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, onError, 
       <label>
         Case folder
         <div className="row">
-          <input value={folder} onChange={(e) => setFolder(e.target.value)} />
-          <button disabled={busy || !folder} onClick={openExisting}>Open</button>
+          <input value={folder} onChange={(e) => setFolder(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && folder && !busy && openExisting()} />
+          <button onClick={() => pick({ directory: true }).then((p) => typeof p === "string" && setFolder(p))}>Browse…</button>
+          <button className="primary" disabled={busy || !folder} onClick={openExisting}>Open</button>
         </div>
       </label>
       <label>

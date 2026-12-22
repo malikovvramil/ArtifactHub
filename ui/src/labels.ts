@@ -1,0 +1,34 @@
+/** Plain names for tables, so nobody needs to know which tool made them. */
+const NAMES: Record<string, string> = {
+  events: "Timeline",
+  files: "Files",
+  jobs: "Tool runs",
+  mftecmd_mft: "Master File Table",
+  evtxecmd_evtx: "Event logs",
+  pecmd_prefetch: "Prefetch",
+  pecmd_timeline: "Prefetch run times",
+  appcompatcacheparser_shimcache: "Shimcache",
+  lecmd_lnk: "Shortcut files (LNK)",
+  jlecmd_automatic: "Jump lists",
+  jlecmd_jumplist_customdestinations: "Jump lists (pinned)",
+  rbcmd_recyclebin: "Recycle Bin",
+  sbecmd_shellbags: "Folders opened (shellbags)",
+  srum_network_usage: "Network usage per program",
+  recmd_registry: "Registry (all entries)",
+};
+const PREFIXES: [string, string][] = [
+  ["recmd_registry_", "Registry: "],
+  ["sqlecmd_chromiumbrowser_", "Chrome/Edge: "],
+  ["sqlecmd_firefox_", "Firefox: "],
+  ["sqlecmd_", "Database: "],
+  ["srumecmd_", "Usage (SRUM): "],
+  ["amcacheparser_amcache_", "Amcache: "],
+  ["wxtcmd_", "Windows Timeline: "],
+  ["sumecmd_", "Server access: "],
+];
+
+export function label(table: string): string {
+  if (NAMES[table]) return NAMES[table];
+  const [prefix, title] = PREFIXES.find(([p]) => table.startsWith(p)) ?? ["", ""];
+  return title + table.slice(prefix.length).replace(/_output$/, "").replace(/_/g, " ");
+}

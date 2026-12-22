@@ -2,10 +2,10 @@ id: srumecmd
 name: SrumECmd
 exe: SrumECmd.exe
 wave: 3
-select: ['^Windows/System32/sru/SRUDB\.dat$']
-also: ['^Windows/System32/sru/', '^Windows/System32/config/SOFTWARE(\.LOG\d)?$']
+select: ['(^|/)Windows/System32/sru/SRUDB\.dat$']
+also: ['(^|/)Windows/System32/sru/', '(^|/)Windows/System32/config/SOFTWARE(\.LOG\d)?$']
 mode: file
-args: ["-f", "{input}", "-r", "{root}/Windows/System32/config/SOFTWARE", "--csv", "{out}"]
+args: ["-f", "{input}", "-r", "{input_dir}/../config/SOFTWARE", "--csv", "{out}"]
 outputs:
   - match: 'NetworkUsages'
     table: srum_network_usage

@@ -1,48 +1,69 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, validTime, type Filter } from "./api";
+import { EMPTY, TimeInput } from "./FilterBar";
+import { label } from "./labels";
 
-const label = (name: string) => (name === "events" ? "Timeline" : name === "files" ? "Files" : name);
+type Props = {
+  active: boolean;
+  /** A "Find everywhere" click elsewhere. */
+  request?: { id: number; text: string };
+  onOpen: (source: string, filter: Partial<Filter>) => void;
+  onError: (s: string) => void;
+};
 
-type Props = { active: boolean; onOpen: (source: string, text: string) => void; onError: (s: string) => void };
-
-export function Search({ active, onOpen, onError }: Props) {
+export function Search({ active, request, onOpen, onError }: Props) {
   const box = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (active) box.current?.focus();
-  }, [active]);
   const [text, setText] = useState("");
-  const [asked, setAsked] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [asked, setAsked] = useState<Filter>();
   const [hits, setHits] = useState<[string, number][]>();
   const [busy, setBusy] = useState(false);
 
-  const run = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (active) box.current?.focus();
+  }, [active]);
+
+  const run = async (filter: Filter) => {
     setBusy(true);
     onError("");
     try {
-      setHits(await api.search(text));
-      setAsked(text);
+      setHits(await api.search(filter));
+      setAsked(filter);
     } catch (error) {
       onError(String(error));
     }
     setBusy(false);
   };
 
+  useEffect(() => {
+    if (!request) return;
+    // Words are matched one by one, so a path with spaces still finds itself.
+    setText(request.text);
+    setFrom("");
+    setTo("");
+    run({ ...EMPTY, text: request.text });
+  }, [request?.id]);
+
+  const ready = text.trim() !== "" || validTime(from) || validTime(to);
+
   return (
     <section className="page">
-      <form className="row wide" onSubmit={run}>
-        <input ref={box} placeholder="File, program, user, URL, IP… (searches every tool)" aria-label="Search everything"
+      <form className="row wide" onSubmit={(e) => { e.preventDefault(); if (ready) run({ ...EMPTY, text, from, to }); }}>
+        <input ref={box} placeholder="File, program, user, URL, IP… (searches every table)" aria-label="Search everything"
           value={text} onChange={(e) => setText(e.target.value)} />
-        <button className="primary" disabled={busy || !text.trim()}>{busy ? "Searching…" : "Search"}</button>
+        <TimeInput label="From" value={from} onChange={setFrom} />
+        <TimeInput label="To" value={to} onChange={setTo} />
+        <button className="primary" disabled={busy || !ready}>{busy ? "Searching…" : "Search"}</button>
       </form>
-      {hits && hits.length === 0 && <p>Nothing contains “{asked}”.</p>}
-      {hits && hits.length > 0 && (
+      {hits && hits.length === 0 && <p>Nothing matches.</p>}
+      {asked && hits && hits.length > 0 && (
         <table>
           <thead><tr><th>Where</th><th>Matching rows</th></tr></thead>
           <tbody>
             {hits.map(([source, count]) => (
               <tr key={source}>
-                <td><button onClick={() => onOpen(source, asked)}>{label(source)}</button></td>
+                <td><button title={source} onClick={() => onOpen(source, { text: asked.text, from: asked.from, to: asked.to })}>{label(source)}</button></td>
                 <td>{count.toLocaleString()}</td>
               </tr>
             ))}

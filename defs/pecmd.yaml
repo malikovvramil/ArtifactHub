@@ -1,7 +1,7 @@
 id: pecmd
 name: PECmd
 exe: PECmd.exe
-select: ['^Windows/Prefetch/[^/]+\.pf$']
+select: ['(^|/)Windows/Prefetch/[^/]+\.pf$']
 args: ["-d", "{input}", "--csv", "{out}", "--csvf", "prefetch.csv"]
 outputs:
   - match: '_Timeline\.csv$'

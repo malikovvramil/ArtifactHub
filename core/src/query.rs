@@ -35,6 +35,15 @@ pub struct Filter {
     pub rule: Option<Rule>,
     pub sort: String,
     pub descending: bool,
+    /// Time range in UTC, either end optional.
+    pub from: String,
+    pub to: String,
+}
+
+impl Filter {
+    fn ranged(&self) -> bool {
+        !self.from.trim().is_empty() || !self.to.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -42,6 +51,8 @@ pub struct Page {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub total: i64,
+    /// Columns a time range was applied to.
+    pub time_columns: Vec<String>,
 }
 
 struct Source {
@@ -60,7 +71,38 @@ fn source(case: &Case, name: &str) -> Result<Source> {
     if name != "files" && name != "jobs" && !tool_tables(case)?.iter().any(|t| t == name) {
         bail!("unknown table");
     }
-    Ok(Source { from: quote(name), columns: columns(case, name)? })
+    let mut list = columns(case, name)?;
+    // Who did it is the first thing to read.
+    if let Some(at) = list.iter().position(|c| c == "User") {
+        list[..=at].rotate_right(1);
+    }
+    Ok(Source { from: quote(name), columns: list })
+}
+
+/// Columns whose values read as dates, judged from a sample.
+fn time_columns(case: &Case, source: &Source) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for column in &source.columns {
+        let text = text_of(column);
+        let sql = format!("SELECT count(try_cast(v AS TIMESTAMP)) FROM (SELECT {text} AS v FROM {} WHERE {text} <> '' LIMIT 50)", source.from);
+        if case.db.query_row(&sql, [], |r| r.get::<_, i64>(0))? > 0 {
+            found.push(column.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Accept "YYYY-MM-DD[ HH:MM[:SS]]" and stretch an upper end to cover what was typed.
+fn bound(value: &str, upper: bool) -> Result<String> {
+    let value = value.trim().replace('T', " ");
+    let digits: String = value.chars().map(|c| if c.is_ascii_digit() { '9' } else { c }).collect();
+    Ok(match digits.as_str() {
+        "9999-99-99" => format!("{value} {}", if upper { "23:59:59.999999" } else { "00:00:00" }),
+        "9999-99-99 99:99" => format!("{value}:{}", if upper { "59.999999" } else { "00" }),
+        "9999-99-99 99:99:99" => format!("{value}{}", if upper { ".999999" } else { "" }),
+        d if d.starts_with("9999-99-99 99:99:99.") => value,
+        _ => bail!("write times as 2020-04-12 or 2020-04-12 14:30"),
+    })
 }
 
 fn text_of(column: &str) -> String {
@@ -71,8 +113,8 @@ fn text_of(column: &str) -> String {
 fn test(column: &str, op: &str, value: &str, values: &mut Vec<String>) -> Result<String> {
     let text = text_of(column);
     let lower = format!("lower({text})");
-    let time = format!("try_cast({} AS TIMESTAMP)", quote(column));
-    let number = format!("try_cast({} AS DOUBLE)", quote(column));
+    let time = format!("try_cast({text} AS TIMESTAMP)");
+    let number = format!("try_cast({text} AS DOUBLE)");
     let mut bind = |v: &str| values.push(v.to_string());
     let sql = match op {
         "is" => { bind(value); format!("{lower} = lower(?)") }
@@ -88,12 +130,12 @@ fn test(column: &str, op: &str, value: &str, values: &mut Vec<String>) -> Result
             parts.iter().for_each(|p| bind(p));
             format!("{lower} IN ({})", vec!["lower(?)"; parts.len()].join(", "))
         }
-        "before" => { bind(value); format!("{time} < try_cast(? AS TIMESTAMP)") }
-        "after" => { bind(value); format!("{time} > try_cast(? AS TIMESTAMP)") }
+        "before" => { bind(&bound(value, false)?); format!("{time} < try_cast(? AS TIMESTAMP)") }
+        "after" => { bind(&bound(value, true)?); format!("{time} > try_cast(? AS TIMESTAMP)") }
         "between" => {
             let Some((a, b)) = value.split_once('|') else { bail!("\"between\" needs two values separated by |") };
-            bind(a.trim());
-            bind(b.trim());
+            bind(&bound(a, false)?);
+            bind(&bound(b, true)?);
             format!("{time} BETWEEN try_cast(? AS TIMESTAMP) AND try_cast(? AS TIMESTAMP)")
         }
         "greater than" => { bind(value); format!("{number} > try_cast(? AS DOUBLE)") }
@@ -148,8 +190,24 @@ fn rule_sql(rule: &Rule, columns: &[String], values: &mut Vec<String>, depth: us
 }
 
 /// WHERE clause and its values. Search words are ANDed, each in any column.
-fn where_sql(source: &Source, filter: &Filter) -> Result<(String, Vec<String>)> {
+fn where_sql(source: &Source, filter: &Filter, times: &[String]) -> Result<(String, Vec<String>)> {
     let (mut clauses, mut values) = (Vec::new(), Vec::new());
+    if filter.ranged() {
+        let mut any = Vec::new();
+        for column in times {
+            let time = format!("try_cast({} AS TIMESTAMP)", text_of(column));
+            let mut ends = Vec::new();
+            for (value, sign, upper) in [(&filter.from, ">=", false), (&filter.to, "<=", true)] {
+                if !value.trim().is_empty() {
+                    ends.push(format!("{time} {sign} try_cast(? AS TIMESTAMP)"));
+                    values.push(bound(value, upper)?);
+                }
+            }
+            any.push(format!("({})", ends.join(" AND ")));
+        }
+        // A table without any time can not fall inside a range.
+        clauses.push(if any.is_empty() { "false".to_string() } else { format!("({})", any.join(" OR ")) });
+    }
     for word in filter.text.split_whitespace() {
         let any = source.columns.iter().map(|c| test(c, "contains", word, &mut values)).collect::<Result<Vec<_>>>()?;
         clauses.push(format!("({})", any.join(" OR ")));
@@ -161,58 +219,107 @@ fn where_sql(source: &Source, filter: &Filter) -> Result<(String, Vec<String>)> 
     Ok((sql, values))
 }
 
-pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -> Result<Page> {
+struct Query {
+    source: Source,
+    clause: String,
+    values: Vec<String>,
+    time_columns: Vec<String>,
+}
+
+fn prepare(case: &Case, name: &str, filter: &Filter) -> Result<Query> {
     let source = source(case, name)?;
-    let (clause, values) = where_sql(&source, filter)?;
-    let from = &source.from;
-    let total = case.db.query_row(&format!("SELECT count(*) FROM {from} {clause}"), params_from_iter(&values), |r| r.get(0))?;
-    let order = if source.columns.contains(&filter.sort) {
+    let time_columns = match filter.ranged() {
+        false => Vec::new(),
+        true if name == "events" => vec!["ts_utc".to_string()],
+        true => time_columns(case, &source)?,
+    };
+    let (clause, values) = where_sql(&source, filter, &time_columns)?;
+    Ok(Query { source, clause, values, time_columns })
+}
+
+/// The SELECT behind both a page and an export, without LIMIT.
+fn select(query: &Query, name: &str, filter: &Filter) -> String {
+    let order = if query.source.columns.contains(&filter.sort) {
         let c = quote(&filter.sort);
         let way = if filter.descending { "DESC" } else { "ASC" };
         // Numbers and times stored as text still sort by value.
-        format!("ORDER BY try_cast({c} AS DOUBLE) {way} NULLS LAST, {c} {way} NULLS LAST")
+        format!("ORDER BY try_cast({} AS DOUBLE) {way} NULLS LAST, {c} {way} NULLS LAST", text_of(&filter.sort))
     } else if name == "events" {
         "ORDER BY ts_utc DESC, id DESC".into()
     } else {
         String::new()
     };
-    let list: Vec<String> = source.columns.iter().map(|c| format!("CAST({} AS VARCHAR)", quote(c))).collect();
-    let sql = format!("SELECT {} FROM {from} {clause} {order} LIMIT {limit} OFFSET {offset}", list.join(", "));
+    let list: Vec<String> = query.source.columns.iter().map(|c| format!("CAST({} AS VARCHAR)", quote(c))).collect();
+    format!("SELECT {} FROM {} {} {order}", list.join(", "), query.source.from, query.clause)
+}
+
+fn count(case: &Case, query: &Query) -> Result<i64> {
+    let sql = format!("SELECT count(*) FROM {} {}", query.source.from, query.clause);
+    Ok(case.db.query_row(&sql, params_from_iter(&query.values), |r| r.get(0))?)
+}
+
+pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -> Result<Page> {
+    let query = prepare(case, name, filter)?;
+    let total = count(case, &query)?;
+    let sql = format!("{} LIMIT {limit} OFFSET {offset}", select(&query, name, filter));
     let mut stmt = case.db.prepare(&sql)?;
-    let width = list.len();
-    let rows = stmt.query_map(params_from_iter(&values), |r| (0..width).map(|i| r.get(i)).collect())?;
-    Ok(Page { columns: source.columns.clone(), rows: rows.collect::<std::result::Result<_, _>>()?, total })
+    let width = query.source.columns.len();
+    let rows = stmt.query_map(params_from_iter(&query.values), |r| (0..width).map(|i| r.get(i)).collect())?;
+    let rows = rows.collect::<std::result::Result<_, _>>()?;
+    Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns })
+}
+
+/// Write every row the filter matches to <case>/export; nothing is held in memory.
+pub fn export(case: &Case, name: &str, filter: &Filter) -> Result<(std::path::PathBuf, u64)> {
+    let query = prepare(case, name, filter)?;
+    let dir = case.folder.join("export");
+    std::fs::create_dir_all(&dir)?;
+    let stamp: String = case.db.query_row("SELECT strftime(now()::TIMESTAMP, '%Y%m%d-%H%M%S')", [], |r| r.get(0))?;
+    let path = dir.join(format!("{name}-{stamp}.csv"));
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+    let mut line = |cells: &mut dyn Iterator<Item = &str>| {
+        let text: Vec<String> = cells.map(csv_cell).collect();
+        std::io::Write::write_all(&mut file, format!("{}\r\n", text.join(",")).as_bytes())
+    };
+    line(&mut query.source.columns.iter().map(String::as_str))?;
+    let mut stmt = case.db.prepare(&select(&query, name, filter))?;
+    let width = query.source.columns.len();
+    let mut rows = stmt.query(params_from_iter(&query.values))?;
+    let mut written = 0;
+    while let Some(row) = rows.next()? {
+        let cells = (0..width).map(|i| row.get::<_, Option<String>>(i)).collect::<std::result::Result<Vec<_>, _>>()?;
+        line(&mut cells.iter().map(|c| c.as_deref().unwrap_or("")))?;
+        written += 1;
+    }
+    std::io::Write::flush(&mut file)?;
+    Ok((path, written))
 }
 
 /// The most frequent values of a column under the current filter.
 pub fn facets(case: &Case, name: &str, column: &str, filter: &Filter) -> Result<Vec<(String, i64)>> {
-    let source = source(case, name)?;
-    if !source.columns.iter().any(|c| c == column) {
+    let query = prepare(case, name, filter)?;
+    if !query.source.columns.iter().any(|c| c == column) {
         bail!("unknown column: {column}");
     }
-    let (clause, values) = where_sql(&source, filter)?;
     let sql = format!(
-        "SELECT {} AS v, count(*) AS n FROM {} {clause} GROUP BY v ORDER BY n DESC, v LIMIT 200",
-        text_of(column), source.from
+        "SELECT {} AS v, count(*) AS n FROM {} {} GROUP BY v ORDER BY n DESC, v LIMIT 200",
+        text_of(column), query.source.from, query.clause
     );
     let mut stmt = case.db.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(&values), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map(params_from_iter(&query.values), |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// How many rows of every source contain all the words.
-pub fn search(case: &Case, text: &str) -> Result<Vec<(String, i64)>> {
-    if text.trim().is_empty() {
+/// How many rows of every source match the words and the time range.
+pub fn search(case: &Case, filter: &Filter) -> Result<Vec<(String, i64)>> {
+    if filter.text.trim().is_empty() && !filter.ranged() {
         return Ok(Vec::new());
     }
-    let filter = Filter { text: text.to_string(), ..Filter::default() };
     let mut hits = Vec::new();
     for name in ["events".to_string(), "files".to_string()].into_iter().chain(tool_tables(case)?) {
-        let source = source(case, &name)?;
-        let (clause, values) = where_sql(&source, &filter)?;
-        let count: i64 = case.db.query_row(&format!("SELECT count(*) FROM {} {clause}", source.from), params_from_iter(&values), |r| r.get(0))?;
-        if count > 0 {
-            hits.push((name, count));
+        let found = count(case, &prepare(case, &name, filter)?)?;
+        if found > 0 {
+            hits.push((name, found));
         }
     }
     Ok(hits)
@@ -354,6 +461,16 @@ mod tests {
         let sorted = page(&case, "demo_t", &Filter { sort: "size".into(), ..Filter::default() }, 0, 10).unwrap();
         assert_eq!(sorted.rows[0][1].as_deref(), Some("9"));
         assert!(facets(&case, "demo_t", "nope", &Filter::default()).is_err());
+        let ranged = |from: &str, to: &str| {
+            let filter = Filter { from: from.into(), to: to.into(), ..Filter::default() };
+            page(&case, "demo_t", &filter, 0, 10).unwrap().total
+        };
+        assert_eq!(ranged("2020-04-01", "2020-04-01"), 1);
+        assert_eq!(ranged("2020-04-01 10:00", ""), 2);
+        assert_eq!(ranged("", "2020-04-01 09:59"), 0);
+        assert!(bound("12/04/2020", false).is_err());
+        let (path, rows) = export(&case, "demo_t", &Filter { from: "2020-05-01".into(), ..Filter::default() }).unwrap();
+        assert_eq!((rows, std::fs::read_to_string(path).unwrap().lines().count()), (1, 2));
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
     }

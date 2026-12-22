@@ -5,3 +5,24 @@ wave: 3
 select: ['/(History|places\.sqlite|Web Data|Cookies|cookies\.sqlite|WebCacheV01\.dat|ActivitiesCache\.db)$']
 also: ['/(History|places\.sqlite|Web Data|Cookies|cookies\.sqlite)-(wal|shm|journal)$']
 args: ["-d", "{input}", "--csv", "{out}"]
+outputs:
+  - match: 'ChromiumBrowser_HistoryVisits'
+    table: sqlecmd_chromiumbrowser_historyvisits
+    events:
+      - {time: "VisitTime (UTC)", type: "Web visit", path: URL, description: "{URLTitle} {URL}"}
+  - match: 'ChromiumBrowser_Downloads'
+    table: sqlecmd_chromiumbrowser_downloads
+    events:
+      - {time: StartTime, type: "Download", path: TargetPath, description: "{TargetPath} from {TabURL}"}
+  - match: 'ChromiumBrowser_KeywordSearches'
+    table: sqlecmd_chromiumbrowser_keywordsearches
+    events:
+      - {time: LastVisitTime, type: "Web search", path: URL, description: "{KeywordSearchTerm}"}
+  - match: 'Firefox_History'
+    table: sqlecmd_firefox_history
+    events:
+      - {time: VisitDate, type: "Web visit", path: URL, description: "{Title} {URL}"}
+  - match: 'Firefox_Downloads'
+    table: sqlecmd_firefox_downloads_placesdb
+    events:
+      - {time: DateAdded, type: "Download", path: URL, description: "{Content} {URL}"}

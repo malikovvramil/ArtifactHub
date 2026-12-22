@@ -1,84 +1,133 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
+import { api, type Filter } from "./api";
 import { CaseScreen } from "./Case";
-import { Search } from "./Search";
+import { SearchEverywhere } from "./context";
+import { forgetViews } from "./DataView";
 import { Overview } from "./Overview";
-import type { Filter } from "./api";
+import { Search } from "./Search";
 import { Tables } from "./Tables";
 import { Timeline } from "./Timeline";
 
 const TABS = ["Case", "Overview", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "EZ tools"] as const;
 type Tab = (typeof TABS)[number];
+type Jump = { id: number; source: string; initial: Partial<Filter> };
 
 export function App() {
   const [tab, setTab] = useState<Tab>("Case");
-  const [folder, setFolder] = useState("");
+  const [past, setPast] = useState<Tab[]>([]);
+  const [folder, setFolder] = useState(() => localStorage.getItem("caseFolder") ?? "");
   const [evidence, setEvidence] = useState("");
-  const [opened, setOpened] = useState(false);
+  // Counts openings and runs; a new number drops everything loaded before. 0: nothing open.
+  const [opened, setOpened] = useState(0);
+  const [visited, setVisited] = useState(new Set<Tab>(["Case"]));
   const [error, setError] = useState("");
   const [gui, setGui] = useState<string[]>([]);
-  // A search result opens its view with the words already filled in.
-  const [jump, setJump] = useState<{ source: string; initial: Partial<Filter> }>();
-  const go = (t: Tab) => {
-    setJump(undefined);
+  const [jumps, setJumps] = useState<Partial<Record<Tab, Jump>>>({});
+  const [request, setRequest] = useState<{ id: number; text: string }>();
+
+  const show = (next: Tab) => {
+    if (next === tab) return;
+    setPast((p) => [...p.slice(-30), tab]);
+    setVisited((v) => new Set(v).add(next));
     setError("");
-    setTab(t);
+    setTab(next);
+  };
+  const back = () => {
+    const previous = past[past.length - 1];
+    if (!previous) return;
+    setPast(past.slice(0, -1));
+    setError("");
+    setTab(previous);
   };
   const open = (source: string, initial: Partial<Filter>) => {
-    setJump({ source, initial });
-    setTab(source === "events" ? "Timeline" : source === "files" ? "Files" : "Artifacts");
+    const target: Tab = source === "events" ? "Timeline" : source === "files" ? "Files" : "Artifacts";
+    setJumps((j) => ({ ...j, [target]: { id: Date.now(), source, initial: { ...initial } } }));
+    show(target);
   };
-  const initial = jump?.initial;
+  const everywhere = (text: string) => {
+    setRequest({ id: Date.now(), text });
+    show("Search");
+  };
+  const loaded = () => {
+    forgetViews();
+    localStorage.setItem("caseFolder", folder);
+    setOpened((n) => n + 1);
+    setJumps({});
+    setRequest(undefined);
+    setPast([]);
+    setVisited(new Set<Tab>(["Case", "Overview"]));
+    setTab("Overview");
+  };
 
-  useEffect(() => void api.defaultCaseFolder().then(setFolder), []);
+  useEffect(() => {
+    if (!folder) api.defaultCaseFolder().then(setFolder);
+  }, []);
   useEffect(() => {
     if (tab === "EZ tools" && gui.length === 0) api.guiTools().then(setGui, (e) => setError(String(e)));
   }, [tab]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        back();
+      }
+    };
+    const mouse = (e: MouseEvent) => e.button === 3 && back();
+    window.addEventListener("keydown", key);
+    window.addEventListener("mouseup", mouse);
+    return () => {
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("mouseup", mouse);
+    };
+  }, [past]);
+
+  const pane = (name: Tab, key: string, content: React.ReactNode) =>
+    opened > 0 && visited.has(name) && (
+      <div key={`${name}-${opened}-${key}`} className={tab === name ? "pane" : "pane off"}>{content}</div>
+    );
+  const table = jumps.Artifacts;
 
   return (
-    <>
+    <SearchEverywhere.Provider value={everywhere}>
       <header>
         <strong>ArtifactHub</strong>
+        <button disabled={past.length === 0} title="Alt+Left" onClick={back}>← Back</button>
         <nav>
           {TABS.map((t) => (
-            <button
-              key={t}
-              className={t === tab ? "selected" : undefined}
-              disabled={!opened && t !== "Case" && t !== "EZ tools"}
-              onClick={() => go(t)}
-            >
+            <button key={t} className={t === tab ? "selected" : undefined}
+              disabled={!opened && t !== "Case" && t !== "EZ tools"} onClick={() => show(t)}>
               {t}
             </button>
           ))}
         </nav>
+        {opened > 0 && <span className="case" title={folder}>{folder.split(/[\\/]/).filter(Boolean).pop()}</span>}
       </header>
       {error && <p className="error" role="alert">{error}</p>}
-      {/* Kept mounted so the run log survives switching tabs. */}
-      <div hidden={tab !== "Case"} className="fill">
-        <CaseScreen
-          folder={folder} setFolder={(f) => { setFolder(f); setOpened(false); }}
-          evidence={evidence} setEvidence={setEvidence}
-          onError={setError} onOpened={() => { setOpened(true); setTab("Timeline"); }}
-        />
+      {/* Views stay mounted once visited, so filters, pages and scroll positions survive. */}
+      <div className="stack">
+        <div className={tab === "Case" ? "pane" : "pane off"}>
+          <CaseScreen
+            folder={folder} setFolder={(f) => { setFolder(f); setOpened(0); }}
+            evidence={evidence} setEvidence={setEvidence}
+            onError={setError} onOpened={loaded}
+          />
+        </div>
+        {pane("Overview", "", <Overview onOpen={open} onError={setError} />)}
+        {pane("Search", "", <Search active={tab === "Search"} request={request} onOpen={open} onError={setError} />)}
+        {pane("Timeline", `${jumps.Timeline?.id}`, <Timeline initial={jumps.Timeline?.initial} onError={setError} />)}
+        {pane("Artifacts", `${table?.id}`, <Tables open={table?.source} initial={table?.initial} onError={setError} />)}
+        {pane("Files", `${jumps.Files?.id}`, <Tables fixed="files" initial={jumps.Files?.initial} onError={setError} />)}
+        {pane("Tool runs", "", <Tables fixed="jobs" onError={setError} />)}
+        <div className={tab === "EZ tools" ? "pane" : "pane off"}>
+          <section className="page">
+            {gui.map((name) => (
+              <button key={name} onClick={() => api.openTool(name).catch((e) => setError(String(e)))}>
+                Open {name.replace(".exe", "")}
+              </button>
+            ))}
+          </section>
+        </div>
       </div>
-      {/* Kept mounted so the results stay while you look at one of them. */}
-      {opened && (
-        <div hidden={tab !== "Search"} className="fill"><Search active={tab === "Search"} onOpen={(source, text) => open(source, { text })} onError={setError} /></div>
-      )}
-      {tab === "Overview" && <Overview onOpen={open} onError={setError} />}
-      {tab === "Timeline" && <Timeline initial={initial} onError={setError} />}
-      {tab === "Artifacts" && <Tables open={jump?.source} initial={initial} onError={setError} />}
-      {tab === "Files" && <Tables key="files" fixed="files" initial={initial} onError={setError} />}
-      {tab === "Tool runs" && <Tables key="jobs" fixed="jobs" onError={setError} />}
-      {tab === "EZ tools" && (
-        <section className="page">
-          {gui.map((name) => (
-            <button key={name} onClick={() => api.openTool(name).catch((e) => setError(String(e)))}>
-              Open {name.replace(".exe", "")}
-            </button>
-          ))}
-        </section>
-      )}
-    </>
+    </SearchEverywhere.Provider>
   );
 }

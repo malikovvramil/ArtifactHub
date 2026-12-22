@@ -1,7 +1,7 @@
 id: mftecmd
 name: MFTECmd
 exe: MFTECmd.exe
-select: ['^\$MFT$']
+select: ['(^|/)\$MFT$']
 mode: file
 args: ["-f", "{input}", "--csv", "{out}", "--csvf", "mft.csv"]
 outputs:

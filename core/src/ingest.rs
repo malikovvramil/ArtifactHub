@@ -44,20 +44,41 @@ pub fn table_name(tool: &Tool, csv: &Path) -> Result<String> {
     Ok(if stem.starts_with(&tool.id) { stem.to_string() } else { format!("{}_{stem}", tool.id) })
 }
 
-pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path) -> Result<()> {
+/// "Users/<name>/..." -> name
+pub fn user_of_path(path: &str) -> Option<String> {
+    let pattern = RegexBuilder::new(r"(?:^|/)(?:Users|Documents and Settings)/([^/]+)/").case_insensitive(true).build().ok()?;
+    Some(pattern.captures(path)?[1].to_string())
+}
+
+/// SBECmd names its output "<user>_NTUSER.csv" and has no column for it.
+pub fn user_of_output(csv: &Path) -> Option<String> {
+    let name = csv.file_name()?.to_string_lossy().into_owned();
+    let pattern = Regex::new(r"^(?:\d{14,}_)?(.+?)_(?:NTUSER|UsrClass)\.csv$").ok()?;
+    Some(pattern.captures(&name)?[1].to_string())
+}
+
+pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path, user: Option<&str>) -> Result<()> {
     let table = table_name(tool, csv)?;
     let path = csv.to_string_lossy();
     // parallel=false: tool output has quoted line breaks, which the parallel reader rejects.
     let read = "SELECT * FROM read_csv(?, header=true, all_varchar=true, delim=',', quote='\"', escape='\"', \
                 null_padding=true, strict_mode=false, max_line_size=33554432, parallel=false)";
     let target = quote(&table);
+    let mut stmt = case.db.prepare(&format!("DESCRIBE {read}"))?;
+    let mut incoming: Vec<String> = stmt.query_map(params![path], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    let mut values: Vec<Option<String>> = Vec::new();
+    let mut read = read.to_string();
+    if !incoming.iter().any(|c| c.eq_ignore_ascii_case("user")) {
+        read = read.replacen("SELECT *", "SELECT *, CAST(? AS VARCHAR) AS \"User\"", 1);
+        values.push(user.map(String::from));
+        incoming.push("User".into());
+    }
+    values.push(Some(path.to_string()));
     let sql = if columns(case, &table)?.is_empty() {
         format!("CREATE TABLE {target} AS {read}")
     } else {
         // New columns from another file are added before appending by name.
         let mut existing = columns(case, &table)?;
-        let mut stmt = case.db.prepare(&format!("DESCRIBE {read}"))?;
-        let incoming: Vec<String> = stmt.query_map(params![path], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         for column in incoming {
             if !existing.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
                 case.db.execute_batch(&format!("ALTER TABLE {target} ADD COLUMN {} VARCHAR", quote(&column)))?;
@@ -66,7 +87,7 @@ pub fn load_csv(case: &Case, job: &str, tool: &Tool, csv: &Path) -> Result<()> {
         }
         format!("INSERT INTO {target} BY NAME {read}")
     };
-    let rows = case.db.execute(&sql, params![path])?;
+    let rows = case.db.execute(&sql, params_from_iter(values))?;
     let rows = if sql.starts_with("CREATE") {
         case.db.query_row(&format!("SELECT count(*) FROM {target}"), [], |r| r.get::<_, i64>(0))?
     } else {
@@ -105,6 +126,52 @@ pub fn relativise_sources(case: &Case) -> Result<()> {
                     params![prefix, prefix],
                 )?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Fill "User" from profile paths and SIDs; drop the column where nothing is known.
+pub fn attribute_users(case: &Case) -> Result<()> {
+    const PROFILE: &str = r"(?i)(^|[\\/])(Users|Documents and Settings)[\\/]([^\\/]+)[\\/]";
+    case.db.execute_batch("CREATE OR REPLACE TEMP TABLE profiles(sid VARCHAR, name VARCHAR)")?;
+    let known = columns(case, "recmd_registry_profilelist")?;
+    if ["KeyName", "ProfileImagePath"].iter().all(|c| known.iter().any(|k| k == c)) {
+        case.db.execute(
+            "INSERT INTO profiles SELECT DISTINCT KeyName, regexp_extract(ProfileImagePath, ?)
+               FROM recmd_registry_profilelist WHERE starts_with(KeyName, 'S-1-5-21-')",
+            params![r"[^\\/]+$"],
+        )?;
+    }
+    for table in tool_tables(case)? {
+        let cols = columns(case, &table)?;
+        if !cols.iter().any(|c| c == "User") {
+            continue;
+        }
+        let t = quote(&table);
+        for column in ["SourceFile", "SourceFilename", "SourceName", "HivePath"] {
+            if cols.iter().any(|c| c == column) {
+                let c = quote(column);
+                // Evidence paths only: a drive letter would be the examiner's own machine.
+                case.db.execute(
+                    &format!("UPDATE {t} SET \"User\" = regexp_extract({c}, ?, 3)
+                              WHERE \"User\" IS NULL AND regexp_matches({c}, ?) AND NOT regexp_matches({c}, '^[A-Za-z]:')"),
+                    params![PROFILE, PROFILE],
+                )?;
+            }
+        }
+        for column in ["SourceName", "SourceFile", "BatchKeyPath", "Sid"] {
+            if cols.iter().any(|c| c == column) {
+                case.db.execute(
+                    &format!("UPDATE {t} SET \"User\" = p.name FROM profiles p
+                              WHERE {t}.\"User\" IS NULL AND regexp_extract({t}.{}, 'S-1-5-21(-[0-9]+)+') = p.sid", quote(column)),
+                    [],
+                )?;
+            }
+        }
+        let filled: i64 = case.db.query_row(&format!("SELECT count(\"User\") FROM {t}"), [], |r| r.get(0))?;
+        if filled == 0 {
+            case.db.execute_batch(&format!("ALTER TABLE {t} DROP COLUMN \"User\""))?;
         }
     }
     Ok(())
@@ -167,7 +234,10 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
                     "INSERT INTO events SELECT nextval('event_id'), ts, {kind}, ?, {user}, {path}, {description}, ?, rid \
                      FROM (SELECT rowid AS rid, try_cast({time} AS TIMESTAMP) AS ts, * FROM {table}) \
                      WHERE ts IS NOT NULL AND ts > TIMESTAMP '1980-01-01'",
-                    user = column(&event.user),
+                    user = match known.iter().any(|c| c == "User") {
+                        true => format!("coalesce(nullif({}, ''), \"User\")", column(&event.user)),
+                        false => column(&event.user),
+                    },
                     path = column(&event.path),
                     time = quote(&event.time),
                     table = quote(&output.table),
@@ -185,6 +255,29 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_attributed_to_users() {
+        let dir = std::env::temp_dir().join(format!("ah-users-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        case.db.execute_batch(
+            "CREATE TABLE recmd_registry_profilelist(KeyName VARCHAR, ProfileImagePath VARCHAR, \"User\" VARCHAR);
+             INSERT INTO recmd_registry_profilelist VALUES ('S-1-5-21-1-2-3-1001', 'C:\\Users\\ann', NULL);
+             CREATE TABLE d_t(SourceFile VARCHAR, SourceName VARCHAR, \"User\" VARCHAR);
+             INSERT INTO d_t VALUES ('C\\Users\\bob\\AppData\\History', NULL, NULL),
+               (NULL, '$Recycle.Bin\\S-1-5-21-1-2-3-1001\\$I1', NULL),
+               ('C:\\Users\\examiner\\case\\x', NULL, NULL);",
+        ).unwrap();
+        attribute_users(&case).unwrap();
+        let mut stmt = case.db.prepare("SELECT coalesce(\"User\", '-') FROM d_t ORDER BY rowid").unwrap();
+        let users: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(users, ["bob", "ann", "-"]);
+        assert_eq!(user_of_path("C/Users/jim/NTUSER.DAT").as_deref(), Some("jim"));
+        assert_eq!(user_of_output(Path::new("jim.tomato_UsrClass.csv")).as_deref(), Some("jim.tomato"));
+        drop(stmt);
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn tags_survive_a_new_run() {

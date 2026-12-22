@@ -2,6 +2,11 @@ id: sbecmd
 name: SBECmd
 exe: SBECmd.exe
 wave: 2
-select: ['^Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
+select: ['(^|/)Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
 also: ['(NTUSER|UsrClass)\.dat\.LOG\d$']
 args: ["-d", "{input}", "--csv", "{out}"]
+outputs:
+  - match: '_(NTUSER|UsrClass)\.csv$'
+    table: sbecmd_shellbags
+    events:
+      - {time: LastInteracted, type: "Folder opened", path: AbsolutePath, description: "{AbsolutePath}"}

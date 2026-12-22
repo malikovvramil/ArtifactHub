@@ -2,6 +2,20 @@ id: recmd
 name: RECmd
 exe: RECmd.exe
 wave: 2
-select: ['^Windows/System32/config/(SYSTEM|SOFTWARE|SAM|SECURITY)$', '^Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
-also: ['^Windows/System32/config/(SYSTEM|SOFTWARE|SAM|SECURITY)\.LOG\d$', '(NTUSER|UsrClass)\.dat\.LOG\d$']
-args: ["-d", "{input}", "--bn", "{tooldir}/BatchExamples/Kroll_Batch.reb", "--csv", "{out}", "--csvf", "registry.csv"]
+select: ['(^|/)Windows/System32/config/(SYSTEM|SOFTWARE|SAM|SECURITY)$', '(^|/)Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
+also: ['(^|/)Windows/System32/config/(SYSTEM|SOFTWARE|SAM|SECURITY)\.LOG\d$', '(NTUSER|UsrClass)\.dat\.LOG\d$']
+mode: file
+args: ["-f", "{input}", "--bn", "{tooldir}/BatchExamples/Kroll_Batch.reb", "--csv", "{out}", "--csvf", "registry.csv"]
+outputs:
+  - match: '_UserAssist\.csv$'
+    table: recmd_registry_userassist
+    events:
+      - {time: LastExecuted, type: "Program run (UserAssist)", path: ProgramName, description: "{ProgramName} (run count {RunCounter})"}
+  - match: '_RecentDocs\.csv$'
+    table: recmd_registry_recentdocs
+    events:
+      - {time: OpenedOn, type: "Document opened", path: TargetName, description: "{TargetName}"}
+  - match: '_USB\.csv$'
+    table: recmd_registry_usb
+    events:
+      - {time: LastConnected, type: "USB last connected", path: SerialNumber, description: "{DeviceDesc} {FriendlyName} {SerialNumber}"}

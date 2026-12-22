@@ -2,12 +2,30 @@ import { invoke } from "@tauri-apps/api/core";
 export { listen } from "@tauri-apps/api/event";
 export { open as pick } from "@tauri-apps/plugin-dialog";
 
-export type Page = { columns: string[]; rows: (string | null)[][]; total: number };
+export type Page = { columns: string[]; rows: (string | null)[][]; total: number; time_columns: string[] };
 export type Found = { id: string; name: string; count: number };
 export type Condition = { column: string; op: string; value: string };
 export type Group = { any: boolean; items: Rule[] };
 export type Rule = Condition | Group;
-export type Filter = { text: string; rule: Group; sort: string; descending: boolean };
+export type Filter = { text: string; rule: Group; sort: string; descending: boolean; from: string; to: string };
+
+const TIME = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$/;
+export const validTime = (s: string) => TIME.test(s.trim());
+
+// Half-typed times are left out until they are complete.
+const cleanRule = (r: Rule): Rule => {
+  if ("items" in r) return { ...r, items: r.items.map(cleanRule) };
+  const timed = r.op === "before" || r.op === "after" || r.op === "between";
+  const parts = r.op === "between" ? r.value.split("|") : [r.value];
+  const complete = parts.length === (r.op === "between" ? 2 : 1) && parts.every(validTime);
+  return timed && !complete ? { ...r, value: "" } : r;
+};
+export const clean = (f: Filter): Filter => ({
+  ...f,
+  from: validTime(f.from) ? f.from.trim() : "",
+  to: validTime(f.to) ? f.to.trim() : "",
+  rule: cleanRule(f.rule) as Group,
+});
 
 export const api = {
   defaultCaseFolder: () => invoke<string>("default_case_folder"),
@@ -15,9 +33,11 @@ export const api = {
   scan: (evidence: string) => invoke<Found[]>("scan", { evidence }),
   run: (evidence: string, tools: string[]) => invoke<void>("run", { evidence, tools }),
   page: (name: string, filter: Filter, offset: number, limit: number) =>
-    invoke<Page>("page", { name, filter, offset, limit }),
-  facets: (name: string, column: string, filter: Filter) => invoke<[string, number][]>("facets", { name, column, filter }),
-  search: (text: string) => invoke<[string, number][]>("search", { text }),
+    invoke<Page>("page", { name, filter: clean(filter), offset, limit }),
+  facets: (name: string, column: string, filter: Filter) =>
+    invoke<[string, number][]>("facets", { name, column, filter: clean(filter) }),
+  search: (filter: Filter) => invoke<[string, number][]>("search", { filter: clean(filter) }),
+  export: (name: string, filter: Filter) => invoke<[string, number]>("export", { name, filter: clean(filter) }),
   rawRow: (event: number) => invoke<[string, string | null][]>("raw_row", { event }),
   setTag: (event: number, tag: string, note: string) => invoke<void>("set_tag", { event, tag, note }),
   tables: () => invoke<[string, number][]>("tables"),

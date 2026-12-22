@@ -1,7 +1,7 @@
 import { useState } from "react";
-import type { Condition, Filter, Group, Rule } from "./api";
+import { validTime, type Condition, type Filter, type Group, type Rule } from "./api";
 
-export const EMPTY: Filter = { text: "", rule: { any: false, items: [] }, sort: "", descending: false };
+export const EMPTY: Filter = { text: "", rule: { any: false, items: [] }, sort: "", descending: false, from: "", to: "" };
 
 const OPERATORS = [
   "contains", "does not contain", "is", "is not", "starts with", "does not start with", "ends with",
@@ -11,10 +11,19 @@ const OPERATORS = [
 const HINTS: Record<string, string> = {
   "is one of": "a | b | c",
   "is not one of": "a | b | c",
-  between: "2020-04-01 | 2020-04-30",
-  before: "2020-04-12 02:00:00",
-  after: "2020-04-12 02:00:00",
+  before: "2020-04-12 14:30",
+  after: "2020-04-12 14:30",
 };
+
+type TimeProps = { label: string; value: string; onChange: (v: string) => void };
+
+/** Plain text, so a time copied from any row can be pasted in. */
+export function TimeInput({ label, value, onChange }: TimeProps) {
+  return (
+    <input className="time" aria-label={label} placeholder={`${label}: YYYY-MM-DD HH:MM`} value={value}
+      aria-invalid={value !== "" && !validTime(value)} onChange={(e) => onChange(e.target.value)} />
+  );
+}
 
 export const isGroup = (r: Rule): r is Group => "items" in r;
 
@@ -30,7 +39,15 @@ function GroupEditor({ group, columns, onChange }: { group: Group; columns: stri
       <select aria-label="Operator" value={c.op} onChange={(e) => replace(i, { ...c, op: e.target.value })}>
         {OPERATORS.map((op) => <option key={op}>{op}</option>)}
       </select>
-      {!c.op.endsWith("empty") && (
+      {c.op === "between" && (
+        <>
+          <TimeInput label="From" value={c.value.split("|")[0] ?? ""}
+            onChange={(v) => replace(i, { ...c, value: `${v}|${c.value.split("|")[1] ?? ""}` })} />
+          <TimeInput label="To" value={c.value.split("|")[1] ?? ""}
+            onChange={(v) => replace(i, { ...c, value: `${c.value.split("|")[0] ?? ""}|${v}` })} />
+        </>
+      )}
+      {!c.op.endsWith("empty") && c.op !== "between" && (
         <input aria-label="Value" placeholder={HINTS[c.op] ?? "value"} value={c.value}
           onChange={(e) => replace(i, { ...c, value: e.target.value })} />
       )}
@@ -77,12 +94,15 @@ export function FilterBar({ source, columns, filter, onChange }: Props) {
   const key = `filters:${source === "events" ? "events" : "table:" + source}`;
   const [saved, setSaved] = useState<Saved>(() => read(key));
   const [name, setName] = useState("");
+  const [naming, setNaming] = useState(false);
+  const used = filter.rule.items.length > 0 || filter.text !== "" || filter.from !== "" || filter.to !== "";
   const add = (rule: Rule) => onChange({ ...filter, rule: { ...filter.rule, items: [...filter.rule.items, rule] } });
   const save = () => {
     const next = { ...saved, [name]: filter };
     localStorage.setItem(key, JSON.stringify(next));
     setSaved(next);
     setName("");
+    setNaming(false);
   };
 
   return (
@@ -90,22 +110,26 @@ export function FilterBar({ source, columns, filter, onChange }: Props) {
       <div className="row">
         <input className="search" placeholder="Search words" aria-label="Search" value={filter.text}
           onChange={(e) => onChange({ ...filter, text: e.target.value })} />
+        <TimeInput label="From" value={filter.from} onChange={(from) => onChange({ ...filter, from })} />
+        <TimeInput label="To" value={filter.to} onChange={(to) => onChange({ ...filter, to })} />
         <button onClick={() => add(newCondition())}>+ Condition</button>
         <button onClick={() => add({ any: true, items: [newCondition(), newCondition()] })}>+ OR group</button>
         <button onClick={() => onChange(EMPTY)}>Clear</button>
         {Object.keys(saved).length > 0 && (
-          <select aria-label="Saved filters" value="" onChange={(e) => saved[e.target.value] && onChange(saved[e.target.value])}>
+          <select aria-label="Saved filters" value="" onChange={(e) => saved[e.target.value] && onChange({ ...EMPTY, ...saved[e.target.value] })}>
             <option value="">Saved filters…</option>
             {Object.keys(saved).map((n) => <option key={n}>{n}</option>)}
           </select>
         )}
-        {filter.rule.items.length > 0 && (
-          <>
-            <input className="name" placeholder="Name this filter" value={name} onChange={(e) => setName(e.target.value)} />
-            <button disabled={!name.trim()} onClick={save}>Save</button>
-          </>
-        )}
+        {/* Always there, so nothing moves while typing. */}
+        <button aria-expanded={naming} disabled={!used} onClick={() => setNaming(!naming)}>Save filter</button>
       </div>
+      {naming && used && (
+        <form className="row" onSubmit={(e) => { e.preventDefault(); if (name.trim()) save(); }}>
+          <input className="name" autoFocus placeholder="Name this filter" value={name} onChange={(e) => setName(e.target.value)} />
+          <button disabled={!name.trim()}>Save</button>
+        </form>
+      )}
       {filter.rule.items.length > 0 && (
         <GroupEditor group={filter.rule} columns={columns} onChange={(rule) => onChange({ ...filter, rule })} />
       )}
