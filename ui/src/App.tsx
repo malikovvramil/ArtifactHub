@@ -61,7 +61,7 @@ export function App() {
       </div>
       {/* Kept mounted so the results stay while you look at one of them. */}
       {opened && (
-        <div hidden={tab !== "Search"} className="fill"><Search onOpen={openHit} onError={setError} /></div>
+        <div hidden={tab !== "Search"} className="fill"><Search active={tab === "Search"} onOpen={openHit} onError={setError} /></div>
       )}
       {tab === "Timeline" && <Timeline initial={initial} onError={setError} />}
       {tab === "Artifacts" && <Tables open={jump?.source} initial={initial} onError={setError} />}

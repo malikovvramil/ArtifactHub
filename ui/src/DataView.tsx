@@ -20,6 +20,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<Page | null>(null);
   const [version, setVersion] = useState(0);
+  const [busy, setBusy] = useState(true);
   const [selected, setSelected] = useState<number>();
   const [menu, setMenu] = useState<Menu>();
   const [facets, setFacets] = useState<{ column: string; values: [string, number][] }>();
@@ -32,15 +33,21 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
 
   useEffect(() => {
     let current = true;
+    setBusy(true);
     const timer = setTimeout(() => {
       api.page(source, filter, offset, PAGE).then(
         (p) => {
           if (!current) return;
           setData(p);
+          setBusy(false);
           setSelected(undefined);
           onError("");
         },
-        (e) => current && onError(String(e)),
+        (e) => {
+          if (!current) return;
+          setBusy(false);
+          onError(String(e));
+        },
       );
     }, 200);
     return () => {
@@ -136,6 +143,7 @@ export function DataView({ source, initial, hide = [], onError, onSelect, toolba
         <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</button>
         <span>{total === 0 ? "0 rows" : `${offset + 1}–${Math.min(offset + PAGE, total)} of ${total.toLocaleString()}`}</span>
         <button disabled={offset + PAGE >= total} onClick={() => setOffset(offset + PAGE)}>Next</button>
+        {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
         <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 190) }}>

@@ -1,9 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
 const label = (name: string) => (name === "events" ? "Timeline" : name === "files" ? "Files" : name);
 
-export function Search({ onOpen, onError }: { onOpen: (source: string, text: string) => void; onError: (s: string) => void }) {
+type Props = { active: boolean; onOpen: (source: string, text: string) => void; onError: (s: string) => void };
+
+export function Search({ active, onOpen, onError }: Props) {
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (active) box.current?.focus();
+  }, [active]);
   const [text, setText] = useState("");
   const [asked, setAsked] = useState("");
   const [hits, setHits] = useState<[string, number][]>();
@@ -25,7 +31,7 @@ export function Search({ onOpen, onError }: { onOpen: (source: string, text: str
   return (
     <section className="page">
       <form className="row wide" onSubmit={run}>
-        <input autoFocus placeholder="File, program, user, URL, IP… (searches every tool)" aria-label="Search everything"
+        <input ref={box} placeholder="File, program, user, URL, IP… (searches every tool)" aria-label="Search everything"
           value={text} onChange={(e) => setText(e.target.value)} />
         <button className="primary" disabled={busy || !text.trim()}>{busy ? "Searching…" : "Search"}</button>
       </form>

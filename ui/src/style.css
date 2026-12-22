@@ -67,3 +67,4 @@ th .head { border: 0; background: none; padding: 0 2px; font-weight: 600; }
 .menu button { border: 0; text-align: left; }
 .menu button:hover:enabled { background: var(--panel); }
 .row.wide { width: min(860px, 100%); }
+.toolbar { align-items: flex-start; }
