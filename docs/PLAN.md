@@ -178,3 +178,9 @@ Stages 0 to 4 make the first usable version.
 
 ## First test: CorporateSecrets
 - Used only as the first trial image. The lab is already solved, so the user's answers become the expected-results checklist (ask for them when the first parse works).
+
+## Change: Rust + Tauri (decided by the user)
+- Replaces the Python backend, pywebview and PyInstaller in sections 2 and 7 with Rust, Tauri 2 and Tauri's installer.
+- Kept: React UI, the tool YAML files, the DuckDB schema (duckdb crate, bundled).
+- The Python engine is a reference prototype until the Rust version matches its row counts, then it is removed.
+- Needs: Rust (rustup) and Visual Studio 2022 Build Tools with the C++ workload.
