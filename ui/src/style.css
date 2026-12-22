@@ -109,3 +109,4 @@ aside { flex-shrink: 0; }
 .matrix .num { text-align: right; }
 .matrix tbody tr:hover { background: var(--panel); }
 .name-link { padding: 0; border: 0; background: none; color: var(--accent); }
+.wide { overflow-x: auto; }

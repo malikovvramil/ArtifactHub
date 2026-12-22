@@ -46,6 +46,39 @@ const filterOf = (link: Link): Filter => ({
   descending: true,
 });
 
+const SHOWN = 4;
+
+/** One row per fact name; the same path written with `.\`, `C:\` or `/` counts once. */
+function Facts({ facts }: { facts: [string, string][] }) {
+  const [open, setOpen] = useState<string[]>([]);
+  const byName = new Map<string, Map<string, string>>();
+  for (const [name, fact] of facts) {
+    const key = name === "Path" ? fact.replace(/\//g, "\\").replace(/^(\.\\|c:\\|\\)/i, "").toLowerCase() : fact;
+    const values = byName.get(name) ?? new Map<string, string>();
+    if (!values.has(key) || /^[a-z]:/i.test(fact)) values.set(key, fact);
+    byName.set(name, values);
+  }
+  return (
+    <table className="facts">
+      <tbody>
+        {[...byName].map(([name, values]) => {
+          const all = [...values.values()];
+          const shown = open.includes(name) ? all : all.slice(0, SHOWN);
+          return (
+            <tr key={name}>
+              <th scope="row">{name}</th>
+              <td>
+                {shown.map((v) => <div key={v}>{v}</div>)}
+                {all.length > shown.length && <button onClick={() => setOpen([...open, name])}>Show all {all.length}</button>}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
 type CardProps = {
   link: Link;
   rows: number;
@@ -94,7 +127,7 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
       {!data && !error && <p className="note" role="status">Loading…</p>}
       {data && data.rows.length === 0 && <p className="note">No rows.</p>}
       {data && data.rows.length > 0 && (
-        <table>
+        <div className="wide"><table>
           <thead><tr>{at.map(([c]) => <th key={c}>{c}</th>)}</tr></thead>
           <tbody>
             {data.rows.map((row, r) => (
@@ -103,7 +136,7 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
       {data && link.count > data.rows.length && (
         <p className="note">Showing {data.rows.length} of {link.count.toLocaleString()} rows, newest first.</p>
@@ -185,20 +218,11 @@ export function Entity({ target, onOpen, onError }: EntityProps) {
         {profile && (
           <>
             <h2>{profile.value}</h2>
-            {profile.facts.length > 0 && (
-              <table className="facts">
-                <tbody>
-                  {profile.facts.map(([name, fact], i) => (
-                    <tr key={i}><th scope="row">{name}</th><td>{fact}</td></tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+            {profile.facts.length > 0 && <Facts key={answer} facts={profile.facts} />}
             {profile.links.length === 0 && <p>Nothing mentions this.</p>}
             {profile.links.some((l) => l.strength !== "exact") && (
               <p className="note">“Name only” is not proof: a different file or account with the same name looks identical.</p>
             )}
-            {timeline.length > 0 && <h2>Timeline</h2>}
             {timeline.map((l, i) => card(l, 30, i))}
             {groups.map(([name, links]) => (
               <div className="found" key={name}>
