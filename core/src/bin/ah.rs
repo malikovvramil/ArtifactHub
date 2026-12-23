@@ -6,7 +6,7 @@
 use artifacthub_core::evidence::{safe_relpath, Source};
 use artifacthub_core::files::{self, Viewer};
 use artifacthub_core::hive::Hive;
-use artifacthub_core::{case::Case, correlate, engine, query, memory};
+use artifacthub_core::{case::Case, correlate, engine, links, memory, query, samples};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
@@ -77,6 +77,42 @@ fn memory_run(image: &str, folder: &str, rest: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compare memory with the disk again and print what stands out.
+fn links_show(folder: &str) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    links::build(&case)?;
+    for table in ["mem_links", "mem_remote"] {
+        let filter = query::Filter::default();
+        let Ok(page) = query::page(&case, table, &filter, 0, 12) else { continue };
+        println!("{table}: {} rows\n  {}", page.total, page.columns.join(" | "));
+        for row in page.rows {
+            println!("  {}", row.iter().map(|c| c.clone().unwrap_or_default().chars().take(90).collect::<String>()).collect::<Vec<_>>().join(" | "));
+        }
+    }
+    Ok(())
+}
+
+fn dump(folder: &str, kind: &str, value: &str) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    for file in memory::dump(&case, kind, value, false)? {
+        println!("{file}");
+    }
+    Ok(())
+}
+
+/// Dump what stands out and write the protected ZIP.
+fn collect(folder: &str) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    let mut viewer = files::Viewer::default();
+    let added = samples::collect(&case, &mut viewer, false, &|m| println!("{m}"))?;
+    let zip = samples::export(&case, &mut viewer)?;
+    println!("{added} added; {} files in {} (password: {})", zip.files, zip.path, samples::PASSWORD);
+    for path in zip.missing {
+        println!("missing: {path}");
+    }
+    Ok(())
+}
+
 /// What the app's file viewer would show for one evidence file.
 fn view(folder: &str, path: &str, words: Option<&str>) -> anyhow::Result<()> {
     let case = existing(folder)?;
@@ -116,6 +152,9 @@ fn main() -> anyhow::Result<()> {
         ["view", folder, path, words] => return view(folder, path, Some(words)),
         ["extract", evidence, pattern, out] => return extract(evidence, pattern, out),
         ["memory", image, folder, rest @ ..] => return memory_run(image, folder, rest),
+        ["links", folder] => return links_show(folder),
+        ["dump", folder, kind, value] => return dump(folder, kind, value),
+        ["collect", folder] => return collect(folder),
         ["trace", ..] | [] | [_] => anyhow::bail!(USAGE),
         _ => {}
     }

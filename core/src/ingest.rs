@@ -23,7 +23,7 @@ pub fn columns(case: &Case, table: &str) -> Result<Vec<String>> {
 pub fn tool_tables(case: &Case) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
         "SELECT table_name FROM information_schema.tables WHERE table_name NOT IN \
-         ('info','files','extracted','jobs','outputs','events','tags','kept_tags') ORDER BY 1",
+         ('info','files','extracted','jobs','outputs','events','tags','kept_tags','samples') ORDER BY 1",
     )?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)

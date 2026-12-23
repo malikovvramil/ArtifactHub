@@ -6,6 +6,7 @@ import { Decoder } from "./Decoder";
 import { Entity, type Target } from "./Entity";
 import { FileView } from "./FileView";
 import { Programs } from "./Programs";
+import { Samples } from "./Samples";
 import { forgetViews } from "./DataView";
 import { Overview } from "./Overview";
 import { Search } from "./Search";
@@ -13,7 +14,7 @@ import { Tables } from "./Tables";
 import { TimeControl } from "./TimeControl";
 import { Timeline } from "./Timeline";
 
-const TABS = ["Case", "Overview", "Programs", "Trace", "Search", "Timeline", "Artifacts", "Files", "Tool runs", "Decode", "EZ tools"] as const;
+const TABS = ["Case", "Overview", "Programs", "Trace", "Search", "Timeline", "Artifacts", "Files", "Samples", "Tool runs", "Decode", "EZ tools"] as const;
 // These work before a case is open.
 const ALWAYS: readonly Tab[] = ["Case", "Decode", "EZ tools"];
 type Tab = (typeof TABS)[number];
@@ -146,6 +147,7 @@ export function App() {
         {pane("Timeline", `${jumps.Timeline?.id}`, <Timeline initial={jumps.Timeline?.initial} onError={setError} />)}
         {pane("Artifacts", `${table?.id}`, <Tables open={table?.source} initial={table?.initial} onError={setError} />)}
         {pane("Files", `${jumps.Files?.id}`, <Tables fixed="files" initial={jumps.Files?.initial} onError={setError} />)}
+        {pane("Samples", "", <Samples active={tab === "Samples"} onError={setError} />)}
         {pane("Tool runs", "", <Tables fixed="jobs" onError={setError} />)}
         <div className={tab === "Decode" ? "pane" : "pane off"}>
           <Decoder active={tab === "Decode"} request={decoding} />

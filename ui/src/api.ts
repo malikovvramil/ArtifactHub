@@ -5,6 +5,9 @@ export { open as pick } from "@tauri-apps/plugin-dialog";
 export type Page = { columns: string[]; rows: (string | null)[][]; total: number; time_columns: string[]; hidden: number };
 export type Found = { id: string; name: string; count: number; optional: boolean };
 export type MemoryPlugin = { id: string; name: string; group: string; quick: boolean };
+export type Sample = { path: string; origin: string; sha256: string; size: number };
+export type Zipped = { path: string; files: number; missing: string[] };
+export type DumpKind = "file" | "program" | "memory" | "dlls" | "injected";
 export type Condition = { column: string; op: string; value: string };
 export type Group = { any: boolean; items: Rule[] };
 export type Rule = Condition | Group;
@@ -93,6 +96,15 @@ export const api = {
   caseMemory: () => invoke<[string, string]>("case_memory"),
   memoryRun: (image: string, pagefile: string, plugins: string[], offline: boolean) =>
     invoke<void>("memory_run", { image, pagefile, plugins, offline }),
+  // Returns the "case:..." paths of what came out; they are also added to the samples.
+  memoryDump: (kind: DumpKind, value: string) =>
+    invoke<string[]>("memory_dump", { kind, value, offline: localStorage.getItem("memoryOffline") === "true" }),
+  samples: () => invoke<Sample[]>("samples_list"),
+  sampleAdd: (path: string) => invoke<void>("sample_add", { path }),
+  sampleRemove: (path: string) => invoke<void>("sample_remove", { path }),
+  samplesCollect: () => invoke<number>("samples_collect", { offline: localStorage.getItem("memoryOffline") === "true" }),
+  samplesExport: () => invoke<Zipped>("samples_export"),
+  samplesFolder: () => invoke<void>("samples_folder"),
   page: (name: string, filter: Filter, offset: number, limit: number) =>
     invoke<Page>("page", { name, filter: clean(filter), offset, limit }),
   facets: (name: string, column: string, filter: Filter) =>

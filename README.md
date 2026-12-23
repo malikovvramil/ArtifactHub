@@ -40,6 +40,30 @@ The first time, Volatility downloads Windows symbol files from Microsoft (their
 name and ID are sent, nothing from the image). Tick **Offline** to prevent this;
 analysis then needs the symbols already in `tools\volatility3\symbols`.
 
+### Memory and disk side by side
+
+After a memory or disk run two tables are made again:
+
+- **Processes compared with the disk**: for each process its file on the disk,
+  Prefetch runs, Amcache hash, signature, what starts it (service, Run key,
+  task), its connections, and what stands out about it (injected code, hidden,
+  wrong folder, unexpected parent, file not on the disk).
+- **Remote addresses and the logs**: each address in memory and the event log
+  records that name it.
+
+These are hints to check, not verdicts.
+
+### Taking files out
+
+Right-click a row of a "Memory:" table to dump a file (from `Files in memory`)
+or a process (program, injected code, DLLs, all memory). Right-click any file to
+add it to **Samples**. The Samples screen writes them into a ZIP with the
+password `infected`, for a malware analysis machine; "Collect what stands out"
+dumps the marked processes first. ArtifactHub never runs these files.
+
+Dumps and samples are ordinary files in the case folder, so antivirus on this
+computer may remove malicious ones. Missing ones are reported.
+
 Volatility has its own [license](https://github.com/volatilityfoundation/volatility3/blob/develop/LICENSE.txt)
 (VSL 1.0): software that runs it and reads its results must have its source
 published when it is given to others.

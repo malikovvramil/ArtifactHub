@@ -324,6 +324,10 @@ export function FileView({ path, onClose, from }: Props) {
           )}
         </div>
         <div className="row">
+          <button disabled={!info || saving} title="Set aside for the password-protected ZIP" onClick={() =>
+            api.sampleAdd(path).then(() => setSaved({ text: "Added to Samples." }), (e) => setSaved({ text: String(e), failed: true }))}>
+            Add to Samples
+          </button>
           <button disabled={!info || saving} onClick={save}>{saving ? "Saving…" : "Save a copy"}</button>
           <button onClick={onClose}>{from ? "← Back" : "Close"}</button>
         </div>

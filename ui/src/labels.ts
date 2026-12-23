@@ -31,6 +31,8 @@ const NAMES: Record<string, string> = {
   outlook_attachments: "E-mail attachments",
   content: "File contents",
   mem_info: "Memory: system information",
+  mem_links: "Memory: processes compared with the disk",
+  mem_remote: "Memory: remote addresses and the logs",
   mem_pslist: "Memory: processes",
   mem_pstree: "Memory: process tree",
   mem_psscan: "Memory: processes found by scanning",

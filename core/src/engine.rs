@@ -269,6 +269,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     let mut every = load_all()?;
     every.extend(crate::memory::tools()?);
     ingest::build_events(case, &every)?;
+    crate::links::build(case)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(())

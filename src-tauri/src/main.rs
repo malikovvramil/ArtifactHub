@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, memory, mhr, query, toolmgr, virustotal, web};
+use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, memory, mhr, query, samples, toolmgr, virustotal, web};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -114,6 +114,69 @@ async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagef
         let (image, pagefile) = (PathBuf::from(image), (!pagefile.is_empty()).then(|| PathBuf::from(pagefile)));
         let options = memory::Options { image: &image, pagefile: pagefile.as_deref(), offline };
         memory::run(case, &options, &plugins, &report)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Dump from the memory image and set what came out aside as samples.
+#[tauri::command]
+async fn memory_dump(app: State<'_, App>, kind: String, value: String, offline: bool) -> Answer<Vec<String>> {
+    let viewer = app.1.clone();
+    with_case(app, move |case| {
+        let made = memory::dump(case, &kind, &value, offline)?;
+        let mut viewer = viewer.lock().map_err(|_| "restart the app")?;
+        for file in &made {
+            samples::add(case, &mut viewer, file, &format!("memory {kind} {value}"))?;
+        }
+        Ok(made)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn samples_list(app: State<'_, App>) -> Answer<Vec<samples::Sample>> {
+    with_case(app, |case| Ok(samples::list(case)?)).await
+}
+
+#[tauri::command]
+async fn sample_add(app: State<'_, App>, path: String) -> Answer<()> {
+    let viewer = app.1.clone();
+    with_case(app, move |case| {
+        let origin = if path.starts_with("case:") { "file made by the case" } else { "disk file" };
+        Ok(samples::add(case, &mut *viewer.lock().map_err(|_| "restart the app")?, &path, origin)?)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn sample_remove(app: State<'_, App>, path: String) -> Answer<()> {
+    with_case(app, move |case| Ok(samples::remove(case, &path)?)).await
+}
+
+#[tauri::command]
+async fn samples_collect(app: State<'_, App>, handle: AppHandle, offline: bool) -> Answer<usize> {
+    let viewer = app.1.clone();
+    with_case(app, move |case| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        Ok(samples::collect(case, &mut *viewer.lock().map_err(|_| "restart the app")?, offline, &report)?)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn samples_export(app: State<'_, App>) -> Answer<samples::Zipped> {
+    let viewer = app.1.clone();
+    with_case(app, move |case| Ok(samples::export(case, &mut *viewer.lock().map_err(|_| "restart the app")?)?)).await
+}
+
+/// Show the folder the ZIPs are written to.
+#[tauri::command]
+async fn samples_folder(app: State<'_, App>) -> Answer<()> {
+    with_case(app, |case| {
+        let folder = case.folder.join("samples");
+        std::fs::create_dir_all(&folder)?;
+        Command::new("explorer.exe").arg(std::path::absolute(folder)?).spawn()?;
         Ok(())
     })
     .await
@@ -361,7 +424,8 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, memory_plugins, case_memory, memory_run, page, facets, search, export, profile, programs, raw_row, set_tag,
+            default_case_folder, open_case, scan, run, memory_plugins, case_memory, memory_run, memory_dump, samples_list, sample_add, sample_remove,
+            samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
             vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,

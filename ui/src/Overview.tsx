@@ -173,6 +173,9 @@ const QUESTIONS: Question[] = [
     cards: [
       { title: "Capture", source: "mem_info", columns: ["Variable", "Value"],
         where: [is("Variable", "is one of", "SystemTime|NtProductType|NtSystemRoot|Major/Minor|KeNumberProcessors")] },
+      { title: "What stands out", source: "mem_links", where: [is("Score", "is not", "0")],
+        columns: ["Flags", "Process", "PID", "Parent", "Path", "On disk", "Connections"] },
+      { title: "Remote addresses", source: "mem_remote", columns: ["Address", "Kind", "Processes", "Ports", "In event logs", "First in logs", "Last in logs"] },
       { title: "Process tree", source: "mem_pstree", columns: ["ImageFileName", "PID", "PPID", "CreateTime", "ExitTime", "Cmd"] },
       { title: "Network connections", source: "mem_netscan", sort: "Created",
         columns: ["Owner", "PID", "Proto", "LocalAddr", "LocalPort", "ForeignAddr", "ForeignPort", "State", "Created"],

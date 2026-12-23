@@ -17,7 +17,7 @@ const PLUGINS: &str = include_str!("../memory.yaml");
 const VOL_SHA256: &str = "c8d6e74cbb68326c8f42f2bd6d01643e5963e4c19d715f10a7a5ee6e41b421d4";
 const TIMEOUT: Duration = Duration::from_secs(3600);
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Plugin {
     pub id: String,
     pub name: String,
@@ -202,6 +202,16 @@ fn tidy(case: &Case, table: &str) -> Result<()> {
             "UPDATE mem_pstree SET ImageFileName = concat(repeat('· ', coalesce(try_cast(TreeDepth AS INTEGER), 0)), ImageFileName)",
         )?;
     }
+    // On Windows 10 it lists each service dozens of times.
+    if table == "mem_svcscan" {
+        let same: Vec<String> = known.iter().filter(|c| !["Offset", "User", "TreeDepth"].contains(&c.as_str())).map(|c| quote(c)).collect();
+        if !same.is_empty() {
+            case.db.execute_batch(&format!(
+                "DELETE FROM mem_svcscan WHERE rowid NOT IN (SELECT min(rowid) FROM mem_svcscan GROUP BY {})",
+                same.join(", ")
+            ))?;
+        }
+    }
     for column in ["User", "TreeDepth"] {
         if known.iter().any(|c| c == column) && known.len() > 1 {
             case.db.execute_batch(&format!("ALTER TABLE {target} DROP COLUMN {}", quote(column)))?;
@@ -307,8 +317,94 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     let mut every = load_all()?;
     every.extend(tools()?);
     ingest::build_events(case, &every)?;
+    progress("Comparing memory with the disk");
+    crate::links::build(case)?;
     progress(&format!("Memory analysed in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(())
+}
+
+/// What can be taken out of the image: a file by its filescan offset, or parts of a process by PID.
+fn dump_args(kind: &str, value: &str) -> Result<Vec<Vec<String>>> {
+    let number = match value.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => value.parse(),
+    }
+    .map_err(|_| anyhow!("\"{value}\" is not a number"))?;
+    let plugin = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    Ok(match kind {
+        // filescan gives a physical address on some Windows versions and a virtual one on others.
+        "file" => {
+            let mut both = vec![
+                plugin(&["windows.dumpfiles", "--physaddr", value]),
+                plugin(&["windows.dumpfiles", "--virtaddr", value]),
+            ];
+            if number > u64::from(u32::MAX) {
+                both.reverse();
+            }
+            both
+        }
+        // A process that is not in the process list is only known to psscan.
+        "program" => vec![
+            plugin(&["windows.pslist", "--pid", value, "--dump"]),
+            plugin(&["windows.psscan", "--pid", value, "--dump"]),
+        ],
+        "memory" => vec![plugin(&["windows.memmap", "--pid", value, "--dump"])],
+        "dlls" => vec![plugin(&["windows.dlllist", "--pid", value, "--dump"])],
+        "injected" => vec![plugin(&["windows.malware.malfind", "--pid", value, "--dump"])],
+        _ => bail!("unknown kind of dump: {kind}"),
+    })
+}
+
+/// Dump something out of the case's memory image. The files are data to look at, never to run.
+/// Returns them as "case:..." paths.
+pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<String>> {
+    let value = value.trim().to_lowercase();
+    let tries = dump_args(kind, &value)?;
+    let info = |key: &str| case.db.query_row("SELECT value FROM info WHERE key = ?", [key], |r| r.get::<_, String>(0)).unwrap_or_default();
+    let (image, pagefile) = (PathBuf::from(info("memory")), PathBuf::from(info("memory_pagefile")));
+    if !image.is_file() {
+        bail!("analyse the memory image first");
+    }
+    let options = Options { image: &image, pagefile: pagefile.is_file().then_some(pagefile.as_path()), offline };
+    let setup = setup(&options)?;
+    let inside = format!("dumped/{kind}-{value}");
+    let into = case.folder.join(&inside);
+    let notes = case.folder.join("output").join("mem_dump").join(format!("{kind}-{value}"));
+    for folder in [&into, &notes] {
+        if folder.exists() {
+            std::fs::remove_dir_all(folder)?;
+        }
+        std::fs::create_dir_all(folder)?;
+    }
+    let tool = Tool { id: "mem_dump".into(), name: format!("Memory dump: {kind} {value}"), ..Plugin::default().tool() };
+    let mut made = Vec::new();
+    for words in &tries {
+        let started = utc_text(SystemTime::now());
+        let log = notes.join("tool.log");
+        let status = toolmgr::hidden(Command::new(&setup.exe).args(&setup.args).arg("-o").arg(&into).args(words))
+            .current_dir(&notes)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(notes.join("listing.csv"))?)
+            .stderr(std::fs::File::create(&log)?)
+            .status()
+            .context("Volatility could not be started")?;
+        made = std::fs::read_dir(&into)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| format!("case:{inside}/{}", e.file_name().to_string_lossy()))
+            .collect();
+        made.sort();
+        let command = format!("{} {} {}", setup.exe.display(), setup.args.join(" "), words.join(" "));
+        let outcome = if made.is_empty() { "no output" } else { "ok" };
+        record(case, &tool, &setup.sha256, &command, outcome, status.code(), &started, &log.to_string_lossy())?;
+        if !made.is_empty() {
+            break;
+        }
+    }
+    if made.is_empty() {
+        bail!("nothing came out: that part is not in this memory image, or antivirus removed it");
+    }
+    Ok(made)
 }
 
 #[cfg(test)]

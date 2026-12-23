@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import { api, type Filter, type Page, type Rule } from "./api";
+import { api, type DumpKind, type Filter, type Page, type Rule } from "./api";
 import { DecodeValue, OpenFile, SearchEverywhere, Trace } from "./context";
 import { markUtc, useTime } from "./time";
 import { filePath, traceAs } from "./trace";
@@ -41,7 +41,7 @@ type Props = {
   onSelect?: (row: Record<string, string>, set: (f: Filter) => void, reload: () => void) => void;
   toolbar?: React.ReactNode;
 };
-type Menu = { x: number; y: number; column: string; value: string; file: string | null };
+type Menu = { x: number; y: number; column: string; value: string; file: string | null; row: Record<string, string> };
 
 /** A filterable, sortable, paged view of one table; the database does the work. */
 export function DataView({ source, initial, hide = [], extra, onError, onSelect, toolbar }: Props) {
@@ -59,6 +59,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const [hideEmpty, setHideEmpty] = useState(() => stored("hideEmpty", true));
   const [choosing, setChoosing] = useState(false);
   const [saved, setSaved] = useState("");
+  const [dumped, setDumped] = useState<string[]>([]);
   const root = useRef<HTMLDivElement>(null);
   const search = useContext(SearchEverywhere);
   const trace = useContext(Trace);
@@ -173,6 +174,43 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const sort = (column: string) =>
     change({ ...filter, sort: column, descending: filter.sort === column ? !filter.descending : column === "ts_utc" });
 
+  const dump = (kind: DumpKind, value: string) => {
+    setDumped([]);
+    setSaved("Dumping from the memory image…");
+    api.memoryDump(kind, value).then(
+      (files) => {
+        setDumped(files);
+        setSaved(`${files.length} file${files.length === 1 ? "" : "s"} dumped and added to Samples.`);
+      },
+      (e) => {
+        setSaved("");
+        onError(String(e));
+      },
+    );
+  };
+
+  const keepSample = (path: string) => {
+    setDumped([]);
+    api.sampleAdd(path).then(
+      () => setSaved(`Added to Samples: ${path}`),
+      (e) => onError(String(e)),
+    );
+  };
+
+  /** What can be taken out of memory for the row under the pointer. */
+  const dumps = (row: Record<string, string>): [string, DumpKind, string][] => {
+    if (!source.startsWith("mem_")) return [];
+    if (source === "mem_filescan") return /^0x[0-9a-f]+$/i.test(row.Offset ?? "") ? [["Dump this file from memory", "file", row.Offset]] : [];
+    const pid = row.PID ?? "";
+    if (!/^\d+$/.test(pid) || pid === "0") return [];
+    return [
+      [`Dump program of PID ${pid}`, "program", pid],
+      [`Dump injected code of PID ${pid}`, "injected", pid],
+      [`Dump DLLs of PID ${pid}`, "dlls", pid],
+      [`Dump all memory of PID ${pid}`, "memory", pid],
+    ];
+  };
+
   const exportAll = () => {
     setSaved("Exporting…");
     api.export(source, full(filter)).then(
@@ -230,7 +268,14 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             {data.hidden.toLocaleString()} matching rows are hidden as known-good. Nothing is deleted; untick to see them.
           </p>
         )}
-        {saved && <p className="note full" role="status">{saved}</p>}
+        {saved && (
+          <p className="note full" role="status">
+            {saved}
+            {dumped.slice(0, 6).map((file) => (
+              <button key={file} title={file} onClick={() => openFile(file)}>Open {file.split("/").pop()}</button>
+            ))}
+          </p>
+        )}
       </div>
       <div className="body">
         <div className="grid">
@@ -263,7 +308,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
                       onContextMenu={(e) => {
                         e.preventDefault();
                         const value = row[i] ?? "";
-                        setMenu({ x: e.clientX, y: e.clientY, column: c, value, file: fileOfRow(row) ?? filePath(c, value) });
+                        const whole = Object.fromEntries(data.columns.map((name, at) => [name, row[at] ?? ""]));
+                        setMenu({ x: e.clientX, y: e.clientY, column: c, value, file: fileOfRow(row) ?? filePath(c, value), row: whole });
                       }}>
                       {time.show(row[i], c)}
                     </td>
@@ -351,11 +397,16 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         {busy && <span role="status">Loading…</span>}
       </div>
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.max(0, Math.min(menu.y, window.innerHeight - 390)) }}>
+        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 250),
+          top: Math.max(0, Math.min(menu.y, window.innerHeight - 410 - 28 * (dumps(menu.row).length + 1))) }}>
+          {dumps(menu.row).map(([label, kind, value]) => (
+            <button key={label} onClick={() => dump(kind, value)}>{label}</button>
+          ))}
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
           <button disabled={!menu.file} title="Sends the file's hash only" onClick={() => menu.file && setOnline({ file: menu.file })}>
             Check online
           </button>
+          <button disabled={!menu.file} onClick={() => menu.file && keepSample(menu.file)}>Add file to Samples</button>
           <button onClick={() => where(menu.column, "is", menu.value)}>Show only this value</button>
           <button onClick={() => where(menu.column, "is not", menu.value)}>Exclude this value</button>
           <button disabled={!menu.value} onClick={() => where(menu.column, "contains", menu.value)}>Contains this</button>
