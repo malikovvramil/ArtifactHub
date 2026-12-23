@@ -35,6 +35,7 @@ const NAMES: Record<string, string> = {
   outlook_messages: "E-mails",
   outlook_attachments: "E-mail attachments",
   content: "File contents",
+  database_rows: "Database contents",
   powershell_scripts: "PowerShell scripts",
   mem_info: "Memory: system information",
   mem_links: "Memory: processes compared with the disk",

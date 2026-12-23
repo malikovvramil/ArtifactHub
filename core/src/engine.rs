@@ -2,7 +2,7 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{bazaar, content, hashes, hidden, ingest, mhr, native, online, process, stop, toolmgr};
+use crate::{bazaar, content, databases, hashes, hidden, ingest, mhr, native, online, process, stop, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
@@ -141,7 +141,7 @@ fn built_in(tool: &Tool) -> bool {
 
 /// Built-in passes that read straight from the evidence, so nothing is copied for them.
 fn reads_evidence(mode: &str) -> bool {
-    matches!(mode, "content" | "hidden" | "hashes" | "hashes_online" | "hashes_mhr" | "hashes_bazaar")
+    matches!(mode, "content" | "databases" | "hidden" | "hashes" | "hashes_online" | "hashes_mhr" | "hashes_bazaar")
 }
 
 /// Parse the evidence with the chosen tools. Returns what failed or was skipped.
@@ -263,6 +263,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         workers(4),
         |launch| match launch.tool.mode.as_str() {
             "content" => index_content(case_folder_of(&launch), launch, &source, &items),
+            "databases" => index_databases(case_folder_of(&launch), launch, &source, &items),
             "hidden" => find_hidden(case_folder_of(&launch), launch, &source, &items),
             "hashes" => check_hashes(case_folder_of(&launch), launch, &source, &items),
             "hashes_online" => ask_online(case_folder_of(&launch), launch, &source, &items),
@@ -447,6 +448,28 @@ fn index_content<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, 
         let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
         let done = content::index(source, &chosen, out)?;
         Ok(format!("{} text files indexed, {} too large to read", done.read, done.too_large))
+    })
+}
+
+fn index_databases<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+    in_process(case_folder, launch, "built-in database contents".to_string(), |launch, out| {
+        let select = patterns(&launch.tool.select)?;
+        let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
+        let done = databases::index(source, &chosen, items, out)?;
+        let mut said = format!("{} databases read, {} rows indexed", done.databases, done.rows);
+        for (count, what) in [
+            (done.unreadable, "damaged or unreadable"),
+            (done.too_large, "too large to read"),
+            (done.cut, "cut at the row limit"),
+        ] {
+            if count > 0 {
+                said.push_str(&format!(", {count} {what}"));
+            }
+        }
+        if done.full {
+            said.push_str("\nthe limit for one case was reached: the rest was not indexed");
+        }
+        Ok(said)
     })
 }
 

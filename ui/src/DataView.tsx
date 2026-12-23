@@ -317,7 +317,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
 
   // These cells hold only a piece of the text (query.rs `page`), so nothing filters or copies them.
   const cut = (column: string) =>
-    (source === SCRIPTS && column === "Script") || ((source === "content" || source === "added_files") && column === "text");
+    (source === SCRIPTS && column === "Script") || ((source === "content" || source === "added_files" || source === "database_rows") && column === "text");
 
   const openMenu = (x: number, y: number, column: string, row: (string | null)[]) => {
     if (!data) return;

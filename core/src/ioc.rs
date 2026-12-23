@@ -389,7 +389,7 @@ fn sources(case: &Case) -> Result<Vec<String>> {
     list.push("files".into());
     // File contents and the MFT are the largest and noisiest; they go last, so that if a kind
     // fills up it is with what the logs and the registry named.
-    list.sort_by_key(|t| (t == "content") as u8 * 2 + (t == "files" || t == "mftecmd_mft") as u8);
+    list.sort_by_key(|t| (t == "content" || t == crate::databases::TABLE) as u8 * 2 + (t == "files" || t == "mftecmd_mft") as u8);
     Ok(list)
 }
 

@@ -1,0 +1,12 @@
+# Not a program: the app reads every SQLite database it finds, so that search reaches apps no parser knows.
+id: databases
+name: Database contents (for search)
+exe: ""
+wave: 3
+mode: databases
+# Database names anywhere; under users' and programs' folders every file is looked at, whatever its name.
+select: ['\.(db|db3|sqlite|sqlite3|sqlitedb)$', '^([^/]+/)?(Users|Documents and Settings|ProgramData)/']
+args: []
+outputs:
+  - match: 'databases\.csv$'
+    table: database_rows

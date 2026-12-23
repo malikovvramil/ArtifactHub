@@ -373,6 +373,7 @@ pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -
     let mut values = query.values.clone();
     let long = match name {
         "content" => Some("text"),
+        crate::databases::TABLE => Some("text"),
         crate::added::TABLE => Some("text"),
         crate::scripts::TABLE => Some(crate::scripts::TEXT),
         _ => None,
