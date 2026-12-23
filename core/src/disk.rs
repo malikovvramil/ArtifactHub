@@ -1,5 +1,8 @@
-//! Disk images (E01 or raw): the partition table, then every file on each NTFS volume, read
+//! Disk images (E01, VHDX or raw): the partition table, then every file on each NTFS or FAT volume, read
 //! without mounting anything. Nothing is ever written to the image.
+mod fat;
+mod vhdx;
+
 use crate::evidence::unix_time;
 use anyhow::{anyhow, bail, Context, Result};
 use ntfs::attribute_value::NtfsAttributeValue;
@@ -32,11 +35,15 @@ pub struct DiskFile {
     unreadable: Option<&'static str>,
 }
 
+enum System {
+    Ntfs { start: u64, len: u64, ntfs: Box<Ntfs> },
+    Fat(fat::Fat),
+}
+
 struct Volume {
     number: usize,
-    start: u64,
     len: u64,
-    ntfs: Ntfs,
+    system: System,
 }
 
 pub struct Disk {
@@ -135,7 +142,7 @@ impl Seek for Split {
 /// Is this a file the disk reader takes?
 pub fn is_image(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    ["e01", "dd", "raw", "img", "001"].contains(&extension.as_str())
+    ["e01", "vhdx", "dd", "raw", "img", "001"].contains(&extension.as_str())
 }
 
 /// Fill as much of the buffer as the image has from there.
@@ -167,11 +174,12 @@ fn partitions(image: &mut Reader) -> Result<Vec<(u64, u64)>> {
     if read_at(image, 0, &mut first)? < 512 {
         bail!("the image is too small to be a disk");
     }
-    if &first[3..11] == b"NTFS    " || &first[3..11] == b"-FVE-FS-" {
+    // A FAT boot sector ends like a partition table does, so it is looked for first.
+    if &first[3..11] == b"NTFS    " || &first[3..11] == b"-FVE-FS-" || fat::kind(&first).is_some() {
         return Ok(vec![(0, len)]);
     }
     if first[510..512] != [0x55, 0xAA] {
-        bail!("no partition table and no NTFS volume at the start of the image");
+        bail!("no partition table and no NTFS or FAT volume at the start of the image");
     }
     let entries = |sector: &[u8; 512]| -> Vec<(u8, u64, u64)> {
         (0..4).map(|i| 446 + i * 16).map(|at| (sector[at + 4], u32le(sector, at + 8), u32le(sector, at + 12))).collect()
@@ -327,17 +335,43 @@ fn walk(part: &mut Part, ntfs: &Ntfs, volume: usize, out: &mut Vec<DiskFile>, no
     Ok(())
 }
 
+/// What an image that was taken for something else really is, from its first sector.
+pub fn looks_like(path: &Path) -> Option<&'static str> {
+    let mut first = [0u8; 512];
+    File::open(path).ok()?.read_exact(&mut first).ok()?;
+    if &first[..8] == b"vhdxfile" {
+        Some("a VHDX disk image")
+    } else if &first[..3] == b"EVF" {
+        Some("an E01 disk image")
+    } else if &first[3..11] == b"NTFS    " {
+        Some("an NTFS disk image")
+    } else if fat::kind(&first).is_some() {
+        Some("a FAT disk image")
+    } else if first[510..] == [0x55, 0xAA] && (0..4).all(|i| matches!(first[446 + i * 16], 0 | 0x80)) {
+        Some("a disk image with a partition table")
+    } else {
+        None
+    }
+}
+
 impl Disk {
     pub fn open(path: &Path) -> Result<Disk> {
         let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let mut notes = Vec::new();
         let mut image: Reader = match extension.as_str() {
+            "vhdx" => {
+                let disk = vhdx::Vhdx::open(path)?;
+                if disk.dirty {
+                    notes.push("the VHDX was not closed cleanly: its last changes are in a log that is not read".into());
+                }
+                Box::new(disk)
+            }
             "e01" => Box::new(ewf::EwfReader::open(path).map_err(|e| anyhow!("the E01 image can not be read: {e}"))?),
             "001" => Box::new(Split::open(path)?),
             _ => Box::new(File::open(path)?),
         };
         let mut volumes = Vec::new();
         let mut files = Vec::new();
-        let mut notes = Vec::new();
         for (index, (start, len)) in partitions(&mut image)?.into_iter().enumerate() {
             let number = index + 1;
             let mut boot = [0u8; 512];
@@ -349,8 +383,32 @@ impl Disk {
                 notes.push(format!("partition {number} is encrypted with BitLocker and was not read"));
                 continue;
             }
+            if fat::kind(&boot).is_some() {
+                match fat::Fat::open(&mut image, start, len) {
+                    Ok((system, entries)) => {
+                        let volume = volumes.len();
+                        files.extend(entries.into_iter().map(|e| DiskFile {
+                            path: e.path,
+                            size: e.size,
+                            created: e.created,
+                            modified: e.modified,
+                            accessed: e.accessed,
+                            record: u64::from(e.first),
+                            volume,
+                            stream: String::new(),
+                            unreadable: e.unreadable,
+                        }));
+                        volumes.push(Volume { number, len, system: System::Fat(system) });
+                        notes.push(format!(
+                            "partition {number} is FAT: its times are the local time of the computer that wrote them, not UTC"
+                        ));
+                    }
+                    Err(e) => notes.push(format!("partition {number} can not be read: {e:#}")),
+                }
+                continue;
+            }
             if &boot[3..11] != b"NTFS    " {
-                notes.push(format!("partition {number} is not NTFS and was not read"));
+                notes.push(format!("partition {number} is neither NTFS nor FAT and was not read"));
                 continue;
             }
             let mut part = Part { image: &mut image, start, len, at: 0 };
@@ -363,10 +421,10 @@ impl Disk {
             };
             ntfs.read_upcase_table(&mut part)?;
             walk(&mut part, &ntfs, volumes.len(), &mut files, &mut notes)?;
-            volumes.push(Volume { number, start, len, ntfs });
+            volumes.push(Volume { number, len, system: System::Ntfs { start, len, ntfs: Box::new(ntfs) } });
         }
         if volumes.is_empty() {
-            bail!("no readable NTFS volume in the image. {}", notes.join("; "));
+            bail!("no readable NTFS or FAT volume in the image. {}", notes.join("; "));
         }
         // The Windows volume keeps plain paths; the others are told apart by their partition.
         let windows = |v: usize| files.iter().any(|f| f.volume == v && f.path.starts_with("Windows/System32/config/"));
@@ -390,17 +448,35 @@ impl Disk {
         let volume = &self.volumes[file.volume];
         // A read that panicked must not stop every later one; each read seeks for itself.
         let lock = || self.image.lock().unwrap_or_else(|e| e.into_inner());
+        let mut block = vec![0u8; 1 << 20];
+        let (start, len, ntfs) = match &volume.system {
+            System::Ntfs { start, len, ntfs } => (*start, *len, ntfs),
+            System::Fat(fat) => {
+                for (mut at, mut left) in fat.extents(file.record as u32, file.size)? {
+                    while left > 0 {
+                        let want = left.min(block.len() as u64) as usize;
+                        let done = read_at(&mut lock(), at, &mut block[..want])?;
+                        if done == 0 {
+                            bail!("the image ends inside this file");
+                        }
+                        out.write_all(&block[..done])?;
+                        at += done as u64;
+                        left -= done as u64;
+                    }
+                }
+                return Ok(());
+            }
+        };
         let mut image = lock();
-        let mut part = Part { image: &mut image, start: volume.start, len: volume.len, at: 0 };
-        let record = volume.ntfs.file(&mut part, file.record)?;
+        let mut part = Part { image: &mut image, start, len, at: 0 };
+        let record = ntfs.file(&mut part, file.record)?;
         let item = record.data(&mut part, &file.stream).context("the file has no such data stream")??;
         let mut value: NtfsAttributeValue = item.to_attribute()?.value(&mut part)?;
         drop(image);
-        let mut block = vec![0u8; 1 << 20];
         loop {
             let done = {
                 let mut image = lock();
-                let mut part = Part { image: &mut image, start: volume.start, len: volume.len, at: 0 };
+                let mut part = Part { image: &mut image, start, len, at: 0 };
                 value.read(&mut part, &mut block)?
             };
             if done == 0 {
@@ -428,6 +504,67 @@ mod tests {
     fn table(data: Vec<u8>) -> Result<Vec<(u64, u64)>> {
         let mut image: Reader = Box::new(Cursor::new(data));
         partitions(&mut image)
+    }
+
+    /// A FAT12 floppy in memory: a file, a deleted file and a folder with a long name.
+    fn floppy() -> Vec<u8> {
+        let mut data = vec![0u8; 64 * 512];
+        data[..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        data[11..13].copy_from_slice(&512u16.to_le_bytes());
+        data[13] = 1;
+        data[14] = 1;
+        data[16] = 1;
+        data[17] = 16;
+        data[19] = 64;
+        data[22] = 1;
+        data[54..59].copy_from_slice(b"FAT12");
+        data[510..512].copy_from_slice(&[0x55, 0xAA]);
+        // Cluster 2 goes on to 3; cluster 4 is free (the deleted file); 5 ends the folder.
+        data[512..521].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x03, 0xF0, 0xFF, 0x00, 0xF0, 0xFF]);
+        let entry = |data: &mut [u8], at: usize, name: &[u8; 11], attribute: u8, first: u16, size: u32| {
+            data[at..at + 11].copy_from_slice(name);
+            data[at + 11] = attribute;
+            data[at + 24..at + 26].copy_from_slice(&((44u16 << 9) | (3 << 5) | 7).to_le_bytes());
+            data[at + 26..at + 28].copy_from_slice(&first.to_le_bytes());
+            data[at + 28..at + 32].copy_from_slice(&size.to_le_bytes());
+        };
+        entry(&mut data, 1024, b"BIG     TXT", 0x20, 2, 600);
+        entry(&mut data, 1056, b"OLD     TXT", 0x20, 4, 5);
+        data[1056] = 0xE5;
+        // A long name "Long folder" before its short entry.
+        data[1088] = 0x41;
+        data[1088 + 11] = 0x0F;
+        for (i, at) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24].into_iter().enumerate() {
+            data[1088 + at] = b"Long folder"[i];
+        }
+        entry(&mut data, 1120, b"LONGFO~1   ", 0x10, 5, 0);
+        // Data starts after the boot sector, the table and one sector of root entries.
+        let cluster = |n: usize| (3 + n - 2) * 512;
+        data[cluster(2)..cluster(4)].fill(b'a');
+        data[cluster(4)..cluster(4) + 5].copy_from_slice(b"gone!");
+        let at = cluster(5);
+        entry(&mut data, at, b".          ", 0x10, 5, 0);
+        entry(&mut data, at + 32, b"EMPTY      ", 0x20, 0, 0);
+        data
+    }
+
+    #[test]
+    fn fat_volumes_are_read_with_deleted_files() {
+        let path = std::env::temp_dir().join(format!("artifacthub-fat-{}.raw", std::process::id()));
+        std::fs::write(&path, floppy()).unwrap();
+        assert_eq!(looks_like(&path), Some("a FAT disk image"));
+        let disk = Disk::open(&path).unwrap();
+        let listed: Vec<_> = disk.files.iter().map(|f| (f.path.as_str(), f.size)).collect();
+        assert_eq!(listed, [("BIG.TXT", 600), ("$Deleted/_LD.TXT", 5), ("Long folder/EMPTY", 0)]);
+        assert_eq!(disk.files[0].modified.as_deref(), Some("2024-03-07 00:00:00.000000"));
+        let content = |i: usize| {
+            let mut out = Vec::new();
+            disk.copy_to(i, &mut out).map(|_| out)
+        };
+        assert_eq!(content(0).unwrap(), vec![b'a'; 600]);
+        assert_eq!(content(1).unwrap(), b"gone!");
+        drop(disk);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

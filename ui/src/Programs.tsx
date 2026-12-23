@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { api, type Program } from "./api";
 import { Trace } from "./context";
+import { DataTable, type Column } from "./DataTable";
 import { useTime } from "./time";
 
 export type ProgramsProps = { onError: (s: string) => void };
@@ -61,14 +62,25 @@ export function Programs({ onError }: ProgramsProps) {
     return (sort.descending ? -order : order) || a.name.localeCompare(b.name);
   });
 
-  const header = (key: string, title: string, number = false) => (
-    <th key={key} className={number ? "num" : undefined}
-      aria-sort={sort.key === key ? (sort.descending ? "descending" : "ascending") : undefined}>
-      <button className="head" onClick={() => setSort({ key, descending: sort.key === key ? !sort.descending : key !== "name" && key !== "users" })}>
-        {title}{sort.key === key ? (sort.descending ? " ↓" : " ↑") : ""}
+  const column = (id: string, title: string, cell: Column<Program>["cell"], more?: Partial<Column<Program>>): Column<Program> => ({
+    id,
+    title,
+    th: { "aria-sort": sort.key === id ? (sort.descending ? "descending" : "ascending") : undefined },
+    head: (
+      <button className="head" onClick={() => setSort({ key: id, descending: sort.key === id ? !sort.descending : id !== "name" && id !== "users" })}>
+        {title}{sort.key === id ? (sort.descending ? " ↓" : " ↑") : ""}
       </button>
-    </th>
-  );
+    ),
+    cell,
+    ...more,
+  });
+  const columns = [
+    column("name", "Program", (p) => <button className="name-link" title={`Trace ${p.name}`} onClick={() => trace("file", p.name)}>{p.name}</button>,
+      { td: (p) => ({ title: p.name }) }),
+    ...present.map((s) => column(s.key, s.title, (p) => rowsIn(p, s.key) || "", { className: "num" })),
+    column("last_run", `Last run (${time.zone})`, (p) => time.show(p.last_run)),
+    column("users", "Users", (p) => p.users.join(", "), { td: (p) => ({ title: p.users.join(", ") }) }),
+  ];
   const reset = <T,>(set: (v: T) => void) => (v: T) => {
     set(v);
     setShown(STEP);
@@ -93,26 +105,7 @@ export function Programs({ onError }: ProgramsProps) {
       {list.length === 0 && <p>No program was found. Run the parsers on the Case screen.</p>}
       {list.length > 0 && matching.length === 0 && <p>No program matches.</p>}
       {matching.length > 0 && (
-        <table className="matrix">
-          <thead>
-            <tr>
-              {header("name", "Program")}
-              {present.map((s) => header(s.key, s.title, true))}
-              {header("last_run", `Last run (${time.zone})`)}
-              {header("users", "Users")}
-            </tr>
-          </thead>
-          <tbody>
-            {sorted.slice(0, shown).map((p) => (
-              <tr key={p.name}>
-                <td title={p.name}><button className="name-link" title={`Trace ${p.name}`} onClick={() => trace("file", p.name)}>{p.name}</button></td>
-                {present.map((s) => <td key={s.key} className="num">{rowsIn(p, s.key) || ""}</td>)}
-                <td>{time.show(p.last_run)}</td>
-                <td title={p.users.join(", ")}>{p.users.join(", ")}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable name="programs" className="matrix" columns={columns} rows={sorted.slice(0, shown)} rowKey={(p) => p.name} />
       )}
       {sorted.length > shown && (
         <button onClick={() => setShown(shown + STEP)}>Show more ({(sorted.length - shown).toLocaleString()} left)</button>

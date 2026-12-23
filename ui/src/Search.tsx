@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, validTime, type Filter } from "./api";
+import { DataTable, type Column } from "./DataTable";
 import { EMPTY, TimeInput } from "./FilterBar";
 import { label } from "./labels";
 import { useTime } from "./time";
@@ -21,6 +22,8 @@ export function Search({ active, request, onOpen, onError }: Props) {
   const [hits, setHits] = useState<[string, number][]>();
   const [busy, setBusy] = useState(false);
   const time = useTime();
+  // The Files table's own switch (Tables.tsx); it is on unless turned off.
+  const tidy = localStorage.getItem("tidyFiles") !== "false";
 
   useEffect(() => {
     if (active) box.current?.focus();
@@ -55,6 +58,29 @@ export function Search({ active, request, onOpen, onError }: Props) {
 
   const ready = text.trim() !== "" || validTime(from) || validTime(to);
 
+  const columns: Column<[string, number]>[] = [
+    {
+      id: "where",
+      title: "Where",
+      // Only drawn with `asked` set.
+      cell: ([source]) => <button title={source} onClick={() => onOpen(source, { text: asked!.text, from: asked!.from, to: asked!.to })}>{label(source)}</button>,
+    },
+    {
+      id: "rows",
+      title: "Matching rows",
+      cell: ([source, count]) => (
+        <>
+          {count.toLocaleString()}
+          {source === "files" && tidy && (
+            <span className="note" title="Turn off “Hide slack and duplicate names” in the Files table to see them all">
+              {" "}incl. slack and duplicate names, hidden when opened
+            </span>
+          )}
+        </>
+      ),
+    },
+  ];
+
   return (
     <section className="page">
       <form className="row wide" onSubmit={(e) => { e.preventDefault(); if (ready) run({ ...EMPTY, text, from, to }); }}>
@@ -67,17 +93,7 @@ export function Search({ active, request, onOpen, onError }: Props) {
       {!time.utc && <p className="note">From and To are UTC, not {time.zone}.</p>}
       {hits && hits.length === 0 && <p>Nothing matches.</p>}
       {asked && hits && hits.length > 0 && (
-        <table>
-          <thead><tr><th>Where</th><th>Matching rows</th></tr></thead>
-          <tbody>
-            {hits.map(([source, count]) => (
-              <tr key={source}>
-                <td><button title={source} onClick={() => onOpen(source, { text: asked.text, from: asked.from, to: asked.to })}>{label(source)}</button></td>
-                <td>{count.toLocaleString()}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable name="search-hits" columns={columns} rows={hits} rowKey={([source]) => source} />
       )}
     </section>
   );

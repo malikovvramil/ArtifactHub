@@ -1,0 +1,23 @@
+/* Field name with its two small buttons on the same line. */
+.tl-field { display: flex; align-items: center; gap: 4px; }
+.tl-field > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tl-field button { padding: 0 6px; font-size: 11px; line-height: 16px; border-color: transparent; background: none; }
+.tl-field button:hover, .tl-field button[aria-expanded="true"] { border-color: var(--line); background: var(--panel); color: var(--text); }
+/* The buttons show on the field in use. Clear, not removed, so that Tab still reaches them. */
+.tl-field button { opacity: 0; }
+dl > div:is(:hover, :focus-within) > .tl-field button, .tl-field button[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .tl-field button { opacity: 1; } }
+
+.tl-marked { align-items: center; justify-content: space-between; }
+
+/* Row tints by kind of event; a hovered, marked or selected row keeps the usual highlight. */
+.grid tbody tr:is(.tl-exec, .tl-file, .tl-web, .tl-network, .tl-logon, .tl-persist, .tl-delete):not(:hover, .selected) {
+  background: var(--tint);
+}
+.grid tr.tl-exec { --tint: light-dark(#e2f3e3, #1d3323); }
+.grid tr.tl-file { --tint: light-dark(#e7f0fc, #1c2a40); }
+.grid tr.tl-web { --tint: light-dark(#f1e8fb, #2d2342); }
+.grid tr.tl-network { --tint: light-dark(#dcf3f2, #133438); }
+.grid tr.tl-logon { --tint: light-dark(#fbf4cf, #353116); }
+.grid tr.tl-persist { --tint: light-dark(#fde8d6, #402a19); }
+.grid tr.tl-delete { --tint: light-dark(#fce2e4, #422025); }

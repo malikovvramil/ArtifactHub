@@ -66,9 +66,11 @@ function useAnswer<T>(ask: ((path: string) => Promise<T>) | undefined, file: str
   const [answer, setAnswer] = useState<T>();
   const [error, setError] = useState("");
   useEffect(() => {
+    // Also when the key is removed: what it fetched leaves the screen with it.
+    setAnswer(undefined);
+    setError("");
     if (!ask) return;
     let current = true;
-    setError("");
     ask(file).then((a) => current && setAnswer(a), (e) => current && setError(String(e)));
     return () => void (current = false);
   }, [!ask, file]);
@@ -161,6 +163,10 @@ function VtBatch() {
   const [pending, setPending] = useState<[string, string][]>();
   const [error, setError] = useState("");
   useEffect(() => {
+    if (!hasKey) {
+      setPending(undefined);
+      setError("");
+    }
     if (!hasKey || batch.running) return;
     api.vtPending().then((list) => (setPending(list), setError("")), (e) => (setPending(undefined), setError(String(e))));
   }, [hasKey, batch.running]);

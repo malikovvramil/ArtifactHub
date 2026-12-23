@@ -1,0 +1,2 @@
+.list .count { color: var(--dim); font-variant-numeric: tabular-nums; }
+.list details.empty summary { margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--dim); }

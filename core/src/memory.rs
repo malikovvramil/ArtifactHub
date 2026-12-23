@@ -1,7 +1,7 @@
 //! Memory images, read by Volatility 3 run as a separate program. Its tables all start with
 //! "mem_", so a disk run and a memory run of one case leave each other alone.
 use crate::case::{check_location, Case};
-use crate::defs::{load_all, Event, Output, Tool};
+use crate::defs::{Event, Output, Tool};
 use crate::engine::{parallel, record, utc_text, workers, Progress, TIMEOUT};
 use crate::ingest::{self, columns, quote, tool_tables};
 use crate::{process, stop, toolmgr};
@@ -256,7 +256,11 @@ fn readable(info: &Done) -> Result<()> {
 /// Put what the plugins made into the case; returns those that failed. `results` starts with
 /// "info", and nothing already in the case is touched unless it read the image.
 fn load(case: &Case, options: &Options, results: Vec<Done>, sha256: &str, progress: Progress) -> Result<Vec<String>> {
-    readable(results.first().context("no info plugin")?)?;
+    // A .raw file is as often a disk as memory; say which it is instead of Volatility's words.
+    readable(results.first().context("no info plugin")?).map_err(|e| match crate::disk::looks_like(options.image) {
+        Some(what) => anyhow!("this is {what}, not a memory image: choose it under Evidence"),
+        None => e,
+    })?;
     ingest::clear_events(case)?;
     // What was read from another image must not stay beside the new results.
     // The same file typed with other slashes is still the same image.
@@ -333,9 +337,7 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     progress("Loading results");
     let failed = load(case, options, results, &setup.sha256, progress)?;
     progress("Building timeline");
-    let mut every = load_all()?;
-    every.extend(tools()?);
-    ingest::build_events(case, &every)?;
+    ingest::build_events(case, &crate::engine::all_tools()?)?;
     progress("Comparing memory with the disk");
     crate::links::build(case)?;
     progress(&format!("Memory analysed in {:.1} s", total.elapsed().as_secs_f32()));

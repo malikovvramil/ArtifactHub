@@ -60,10 +60,10 @@ pub fn find(names: &[String]) -> HashMap<String, PathBuf> {
     found
 }
 
-fn signatures(paths: &[PathBuf]) -> Result<HashMap<String, bool>> {
+fn signatures(paths: &[PathBuf], signer: &str) -> Result<HashMap<String, bool>> {
     let script = format!(
         "$input | ForEach-Object {{ $s = Get-AuthenticodeSignature -LiteralPath $_; \
-         \"$($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject.StartsWith('{SIGNER}'))|$_\" }}"
+         \"$($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject.StartsWith('{signer}'))|$_\" }}"
     );
     let mut child = hidden(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
         .env_remove("PSModulePath")
@@ -81,6 +81,12 @@ fn signatures(paths: &[PathBuf]) -> Result<HashMap<String, bool>> {
         .collect())
 }
 
+/// Whether a file carries a valid signature of this publisher, given as its subject starts.
+pub fn signed_by(path: &Path, signer: &str) -> Result<bool> {
+    let signed = signatures(&[path.to_path_buf()], signer)?;
+    Ok(signed.get(&path.display().to_string()).copied().unwrap_or(false))
+}
+
 pub fn sha256(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
@@ -95,7 +101,7 @@ pub fn resolve(names: &[String]) -> Result<HashMap<String, Status>> {
         .flat_map(|exe| [exe.clone(), exe.with_extension("dll")])
         .filter(|p| p.exists())
         .collect();
-    let signed = signatures(&targets)?;
+    let signed = signatures(&targets, SIGNER)?;
     let ok = |p: &Path| signed.get(&p.display().to_string()).copied().unwrap_or(false);
     let mut result = HashMap::new();
     for (name, path) in found {

@@ -12,3 +12,6 @@ __pycache__/
 *.duckdb
 *.ad1
 target/
+*.pcap
+*.pcapng
+*.cap

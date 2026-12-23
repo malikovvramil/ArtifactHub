@@ -194,7 +194,72 @@ fn rule_sql(rule: &Rule, columns: &[String], values: &mut Vec<String>, depth: us
     }
 }
 
-/// WHERE clause and its values. Search words are ANDed, each in any column.
+/// One thing the search box asks for.
+struct Term<'a> {
+    /// Written with a "-" in front: rows with it are left out.
+    exclude: bool,
+    /// What stands before a ":"; a column only if the table has one of that name.
+    column: Option<&'a str>,
+    value: &'a str,
+    /// All of it but the "-", searched as a word when there is no such column.
+    whole: &'a str,
+}
+
+impl<'a> Term<'a> {
+    /// The column it is about, if any, and what to look for.
+    fn aimed<'c>(&self, columns: &'c [String]) -> (Option<&'c String>, &'a str) {
+        let column = self.column.and_then(|name| columns.iter().find(|c| c.to_lowercase() == name.to_lowercase()));
+        (column, if column.is_some() { self.value } else { self.whole })
+    }
+}
+
+/// The search box: all of the outer list must hold, and of each inner list (joined by OR) any one.
+/// `word`, `-word`, `"exact phrase"`, `a OR b`, `column:value`.
+fn terms(text: &str) -> Vec<Vec<Term<'_>>> {
+    let mut all: Vec<Vec<Term>> = Vec::new();
+    let mut or = false;
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let exclude = rest.strip_prefix('-').is_some_and(|r| r.starts_with(|c: char| !c.is_whitespace()));
+        let body = &rest[usize::from(exclude)..];
+        let word_end = body.find(char::is_whitespace).unwrap_or(body.len());
+        // A quote opens a phrase at the start, or right after "column:".
+        let quote = if body.starts_with('"') { Some(0) } else { body[..word_end].find(":\"").map(|colon| colon + 1) };
+        let (column, value, end) = match quote {
+            Some(open) => {
+                let inner = &body[open + 1..];
+                // A phrase still being typed runs to the end.
+                let close = inner.find('"');
+                let end = close.map_or(body.len(), |at| open + at + 2);
+                ((open > 0).then(|| &body[..open - 1]), &inner[..close.unwrap_or(inner.len())], end)
+            }
+            None => match body[..word_end].split_once(':') {
+                Some((column, value)) => (Some(column), value, word_end),
+                None => (None, &body[..word_end], word_end),
+            },
+        };
+        let whole = if quote == Some(0) { value } else { &body[..end] };
+        rest = body[end..].trim_start();
+        if !exclude && quote.is_none() && whole == "OR" {
+            // With nothing before it, or nothing after it yet, it joins nothing.
+            or = !all.is_empty();
+            continue;
+        }
+        if whole.is_empty() {
+            continue;
+        }
+        let term = Term { exclude, column, value, whole };
+        match all.last_mut() {
+            Some(any) if or => any.push(term),
+            _ => all.push(vec![term]),
+        }
+        or = false;
+    }
+    all
+}
+
+/// WHERE clause and its values. What the search box asks for is looked for in any column
+/// unless it names one.
 fn where_sql(source: &Source, filter: &Filter, times: &[String]) -> Result<(String, Vec<String>)> {
     let (mut clauses, mut values) = (Vec::new(), Vec::new());
     if filter.ranged() {
@@ -213,9 +278,22 @@ fn where_sql(source: &Source, filter: &Filter, times: &[String]) -> Result<(Stri
         // A table without any time can not fall inside a range.
         clauses.push(if any.is_empty() { "false".to_string() } else { format!("({})", any.join(" OR ")) });
     }
-    for word in filter.text.split_whitespace() {
-        let any = source.columns.iter().map(|c| test(c, "contains", word, &mut values)).collect::<Result<Vec<_>>>()?;
-        clauses.push(format!("({})", any.join(" OR ")));
+    for any in terms(&filter.text) {
+        let mut parts = Vec::new();
+        for term in any {
+            let (column, value) = term.aimed(&source.columns);
+            // "column:" with the value still to be typed.
+            if value.is_empty() {
+                continue;
+            }
+            let columns = column.map_or(source.columns.as_slice(), std::slice::from_ref);
+            let found = columns.iter().map(|c| test(c, "contains", value, &mut values)).collect::<Result<Vec<_>>>()?;
+            let not = if term.exclude { "NOT " } else { "" };
+            parts.push(format!("{not}({})", found.join(" OR ")));
+        }
+        if !parts.is_empty() {
+            clauses.push(format!("({})", parts.join(" OR ")));
+        }
     }
     if let Some(rule) = &filter.rule {
         clauses.extend(rule_sql(rule, &source.columns, &mut values, 0)?);
@@ -247,15 +325,20 @@ fn prepare(case: &Case, name: &str, filter: &Filter) -> Result<Query> {
     Ok(Query { source, clause, values, time_columns })
 }
 
-/// The first word or "contains" value of the filter: what a long text is shown around.
-fn needle(filter: &Filter) -> String {
+/// The first thing searched for in the `long` column, else the first "contains" value of the
+/// conditions: what a long text is shown around.
+fn needle(filter: &Filter, columns: &[String], long: &str) -> String {
     fn condition(rule: &Rule) -> Option<&str> {
         match rule {
             Rule::Group { items, .. } => items.iter().find_map(condition),
             Rule::Condition { op, value, .. } => (op == "contains" && !value.is_empty()).then_some(value.as_str()),
         }
     }
-    filter.text.split_whitespace().next().or_else(|| filter.rule.as_ref().and_then(condition)).unwrap_or("").to_string()
+    let typed = terms(&filter.text).into_iter().flatten().filter(|term| !term.exclude).find_map(|term| {
+        let (column, value) = term.aimed(columns);
+        (column.is_none_or(|c| c == long) && !value.is_empty()).then_some(value)
+    });
+    typed.or_else(|| filter.rule.as_ref().and_then(condition)).unwrap_or("").to_string()
 }
 
 /// The SELECT behind both a page and an export, without LIMIT.
@@ -288,14 +371,21 @@ pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -
     };
     let mut sql = format!("{} LIMIT {limit} OFFSET {offset}", select(&query, name, filter));
     let mut values = query.values.clone();
-    if name == "content" {
-        // A whole file per cell would make the page huge; show the part that matched.
+    let long = match name {
+        "content" => Some("text"),
+        crate::added::TABLE => Some("text"),
+        crate::scripts::TABLE => Some(crate::scripts::TEXT),
+        _ => None,
+    };
+    if let Some(column) = long {
+        // A whole file or script per cell would make the page huge; show the part that matched.
+        let c = quote(column);
         sql = sql.replacen(
-            "CAST(\"text\" AS VARCHAR)",
-            "substr(\"text\", greatest(1, strpos(lower(\"text\"), lower(?)) - 80), 400)",
+            &format!("CAST({c} AS VARCHAR)"),
+            &format!("substr({c}, greatest(1, strpos(lower({c}), lower(?)) - 80), 400)"),
             1,
         );
-        values.insert(0, needle(filter));
+        values.insert(0, needle(filter, &query.source.columns, column));
     }
     let mut stmt = case.db.prepare(&sql)?;
     let width = query.source.columns.len();
@@ -332,22 +422,35 @@ pub fn export(case: &Case, name: &str, filter: &Filter) -> Result<(std::path::Pa
 
 /// The most frequent values of a column under the current filter.
 pub fn facets(case: &Case, name: &str, column: &str, filter: &Filter) -> Result<Vec<(String, i64)>> {
+    facets_found(case, name, column, filter, "", false)
+}
+
+/// Up to 200 values of a column with their counts: only those containing `find` (of all the
+/// values, not of the 200), the most frequent first or, with `rarest`, the least.
+pub fn facets_found(case: &Case, name: &str, column: &str, filter: &Filter, find: &str, rarest: bool) -> Result<Vec<(String, i64)>> {
     let query = prepare(case, name, filter)?;
     if !query.source.columns.iter().any(|c| c == column) {
         bail!("unknown column: {column}");
     }
+    if name == crate::scripts::TABLE && column == crate::scripts::TEXT {
+        bail!("whole scripts are not counted; search or open them instead");
+    }
+    let way = if rarest { "ASC" } else { "DESC" };
+    // Every value contains "", so an empty `find` keeps them all.
     let sql = format!(
-        "SELECT {} AS v, count(*) AS n FROM {} {} GROUP BY v ORDER BY n DESC, v LIMIT 200",
+        "SELECT v, n FROM (SELECT {} AS v, count(*) AS n FROM {} {} GROUP BY v) WHERE contains(lower(v), lower(?)) ORDER BY n {way}, v LIMIT 200",
         text_of(column), query.source.from, query.clause
     );
+    let mut values = query.values;
+    values.push(find.to_string());
     let mut stmt = case.db.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(&query.values), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map(params_from_iter(&values), |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// How many rows of every source match the words and the time range.
 pub fn search(case: &Case, filter: &Filter) -> Result<Vec<(String, i64)>> {
-    if filter.text.trim().is_empty() && !filter.ranged() {
+    if terms(&filter.text).is_empty() && !filter.ranged() {
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
@@ -394,7 +497,7 @@ fn html(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn csv_cell(text: &str) -> String {
+pub(crate) fn csv_cell(text: &str) -> String {
     // A leading = + - @ would run as a formula in a spreadsheet.
     let guard = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
     format!("\"{guard}{}\"", text.replace('"', "\"\""))
@@ -506,6 +609,83 @@ mod tests {
         assert!(bound("12/04/2020", false).is_err());
         let (path, rows) = export(&case, "demo_t", &Filter { from: "2020-05-01".into(), ..Filter::default() }).unwrap();
         assert_eq!((rows, std::fs::read_to_string(path).unwrap().lines().count()), (1, 2));
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_box_syntax() {
+        let (case, dir) = sample();
+        case.db.execute_batch(
+            r#"CREATE TABLE cmd_t("User" VARCHAR, line VARCHAR);
+             INSERT INTO cmd_t VALUES
+                 ('ann', 'C:\Users\ann\run.exe -enc abc'),
+                 ('bob', 'curl http://example.com/a out'),
+                 ('bob', 'say "hi there" user:ann nope:1'),
+                 (NULL, 'there hi');"#,
+        ).unwrap();
+        let found = |text: &str| page(&case, "cmd_t", &Filter { text: text.into(), ..Filter::default() }, 0, 10).unwrap().total;
+        // Plain words: all of them, in any column, whatever the case.
+        assert_eq!(found("HI there"), 2);
+        assert_eq!(found("bob curl"), 1);
+        assert_eq!(found("-bob"), 2);
+        assert_eq!(found("there -bob"), 1);
+        assert_eq!(found("\"hi there\""), 1);
+        assert_eq!(found("\"hi there"), 1);
+        assert_eq!(found("-\"hi there\""), 3);
+        assert_eq!(found("\"-enc\""), 1);
+        assert_eq!(found("curl OR enc"), 2);
+        assert_eq!(found("curl OR enc bob"), 1);
+        assert_eq!(found("abc OR curl OR \"there hi\""), 3);
+        // "or" is a word; an OR with nothing to join is ignored.
+        assert_eq!(found("curl or enc"), 0);
+        assert_eq!(found("curl OR"), 1);
+        assert_eq!(found("OR curl"), 1);
+        assert_eq!(found("user:bob"), 2);
+        assert_eq!(found("USER:Bob -line:curl"), 1);
+        assert_eq!(found("-user:bob"), 2);
+        assert_eq!(found("line:\"hi there\""), 1);
+        assert_eq!(found("user:ann OR line:curl"), 2);
+        assert_eq!(found("user:"), 4);
+        // No such column: the whole token is a word.
+        assert_eq!(found("C:\\Users"), 1);
+        assert_eq!(found("http://example.com/a"), 1);
+        assert_eq!(found("nope:1"), 1);
+        assert_eq!(found("nope:\"hi"), 0);
+        assert_eq!(found("line:\"' OR 1=1 --\""), 0);
+        assert_eq!(found("- \"\""), 1);
+
+        let columns = ["User".to_string(), "line".to_string()];
+        let around = |text: &str| needle(&Filter { text: text.into(), ..Filter::default() }, &columns, "line");
+        assert_eq!(around("-curl \"hi there\" abc"), "hi there");
+        assert_eq!(around("user:bob line:curl"), "curl");
+        assert_eq!(around("C:\\Users"), "C:\\Users");
+        assert_eq!(around("-curl"), "");
+
+        let hits = |text: &str| search(&case, &Filter { text: text.into(), ..Filter::default() }).unwrap();
+        assert!(hits("OR \"\"").is_empty());
+        assert!(hits("curl OR calc").iter().any(|(name, n)| name == "cmd_t" && *n == 1));
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn values_can_be_narrowed_and_turned_round() {
+        let (case, dir) = sample();
+        case.db.execute_batch(
+            "CREATE TABLE many_t(v VARCHAR);
+             INSERT INTO many_t SELECT 'common' || (i % 250) FROM range(500) t(i);
+             INSERT INTO many_t VALUES ('Rare one'), (NULL), (NULL), (NULL);",
+        ).unwrap();
+        let values = |find: &str, rarest: bool| facets_found(&case, "many_t", "v", &Filter::default(), find, rarest).unwrap();
+        assert_eq!(values("", false).len(), 200);
+        assert_eq!(values("", false)[0], (String::new(), 3));
+        // Beyond the first 200, and whatever the case.
+        assert_eq!(values("rARE", false), [("Rare one".to_string(), 1)]);
+        assert_eq!(values("", true)[0], ("Rare one".to_string(), 1));
+        assert_eq!(values("' OR 1=1 --", false), []);
+        let filtered = Filter { text: "common7".into(), ..Filter::default() };
+        assert_eq!(facets_found(&case, "many_t", "v", &filtered, "common77", false).unwrap(), [("common77".to_string(), 2)]);
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1,3 +1,4 @@
+import { DataTable, useLayout, type Column } from "./DataTable";
 import { useEffect, useRef, useState } from "react";
 import { api, type Filter, type Kind, type Link, type Page, type Profile } from "./api";
 import { tip } from "./DataView";
@@ -23,6 +24,8 @@ const VIEWS: Record<string, { sort?: string; columns: string[] }> = {
   mftecmd_mft: { sort: "LastModified0x10", columns: ["FileName", "ParentPath", "FileSize", "Created0x10", "LastModified0x10", "InUse"] },
   pecmd_prefetch: { sort: "LastRun", columns: ["ExecutableName", "RunCount", "LastRun", "SourceFilename"] },
   pecmd_timeline: { sort: "RunTime", columns: ["RunTime", "ExecutableName"] },
+  execution_chain: { sort: "Time", columns: ["Time", "Kind", "Program", "Arch", "CommandLine", "Decoded"] },
+  decoded_commands: { sort: "Time", columns: ["Time", "Source", "Decoded", "CommandLine"] },
   recmd_registry_userassist: { sort: "LastExecuted", columns: ["ProgramName", "RunCounter", "LastExecuted"] },
   recmd_registry_bamdam: { sort: "ExecutionTime", columns: ["Program", "ExecutionTime"] },
   recmd_registry: { columns: ["Description", "ValueName", "ValueData", "KeyPath", "LastWriteTimestamp"] },
@@ -37,6 +40,7 @@ const VIEWS: Record<string, { sort?: string; columns: string[] }> = {
   sqlecmd_chromiumbrowser_historyvisits: { sort: "VisitTime (UTC)", columns: ["VisitTime (UTC)", "URLTitle", "URL"] },
   sqlecmd_chromiumbrowser_downloads: { sort: "StartTime", columns: ["StartTime", "TargetPath", "TabURL"] },
   sqlecmd_firefox_history: { sort: "LastVisitDate", columns: ["LastVisitDate", "Title", "URL"] },
+  webcache_entries: { sort: "AccessedTime", columns: ["AccessedTime", "Kind", "Url", "FileName"] },
 };
 const COLUMNS = 6;
 const NO_COLUMN = -1;
@@ -56,7 +60,7 @@ function Facts({ facts }: { facts: [string, string][] }) {
   const time = useTime();
   // A fact may be a time with its kind after it, as in "2016-06-21 02:24:12 (Run)"; sentences stay as they are.
   const parts = (name: string, fact: string) => {
-    const [, stamp, kind = ""] = /^(.*?)( \([^()]*\))?$/.exec(fact) ?? [fact, fact];
+    const [, stamp, kind = ""] = /^(.*?)( \((?:[^()]|\([^()]*\))*\))?$/.exec(fact) ?? [fact, fact];
     return { text: time.show(stamp, name) + kind, zone: time.tag(name, [stamp]) };
   };
   const byName = new Map<string, Map<string, string>>();
@@ -101,6 +105,7 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
   const [data, setData] = useState<Page>();
   const [error, setError] = useState("");
   const time = useTime();
+  const layout = useLayout(`trace:${link.source}`);
 
   useEffect(() => {
     let current = true;
@@ -124,6 +129,15 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
     return [...new Set([...user, ...rest])].slice(0, COLUMNS).map((c) => [c, data.columns.indexOf(c)] as const);
   })();
   const pick = (row: (string | null)[]) => data && onSelect(data.columns.map((c, i) => [c, row[i]]));
+  const columns: Column<(string | null)[]>[] = at.map(([c, i]) => {
+    const zone = data && time.tag(c, data.rows.map((r) => r[i]));
+    return {
+      id: c,
+      head: <>{c}{zone && <span className="zone">{zone}</span>}</>,
+      cell: (row) => time.show(row[i], c),
+      td: (row) => ({ title: tip(time.show(row[i], c)) }),
+    };
+  });
 
   return (
     <div>
@@ -139,23 +153,10 @@ function LinkCard({ link, rows, onOpen, onSelect }: CardProps) {
       {!data && !error && <p className="note" role="status">Loading…</p>}
       {data && data.rows.length === 0 && <p className="note">No rows.</p>}
       {data && data.rows.length > 0 && (
-        <div className="wide"><table>
-          <thead>
-            <tr>
-              {at.map(([c, i]) => {
-                const zone = time.tag(c, data.rows.map((r) => r[i]));
-                return <th key={c}>{c}{zone && <span className="zone">{zone}</span>}</th>;
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {data.rows.map((row, r) => (
-              <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
-                {at.map(([c, i]) => <td key={c} title={tip(time.show(row[i], c))}>{time.show(row[i], c)}</td>)}
-              </tr>
-            ))}
-          </tbody>
-        </table></div>
+        <div className="wide">
+          <DataTable layout={layout} columns={columns} rows={data.rows}
+            row={(row) => ({ tabIndex: 0, onClick: () => pick(row), onKeyDown: (e) => e.key === "Enter" && pick(row) })} />
+        </div>
       )}
       {data && link.count > data.rows.length && (
         <p className="note">Showing {data.rows.length} of {link.count.toLocaleString()} rows, newest first.</p>

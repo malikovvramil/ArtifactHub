@@ -95,7 +95,7 @@ impl<W: Write> Write for Hashing<W> {
 }
 
 /// "2020-04-15 04:12:30.784928" (UTC) -> SystemTime
-fn parse_time(value: Option<&String>) -> Option<SystemTime> {
+pub(crate) fn parse_time(value: Option<&String>) -> Option<SystemTime> {
     let v = value?;
     let mut parts = v.split(|c: char| !c.is_ascii_digit());
     let mut next = || parts.next()?.parse::<i64>().ok();

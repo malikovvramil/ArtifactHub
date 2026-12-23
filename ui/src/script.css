@@ -1,0 +1,4 @@
+/* The script viewer: only the blocks near the screen are laid out, so megabytes stay quick. */
+.script .chunk { content-visibility: auto; }
+.script .viewer-content.unwrapped { white-space: pre; }
+.script mark.current { outline: 2px solid var(--accent); background: light-dark(#ffb300, #ffd54f); color: #000; }

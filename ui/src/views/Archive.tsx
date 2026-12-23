@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { api, type ArchiveEntry } from "../api";
+import { DataTable, type Column } from "../DataTable";
 import { useLoad, useTimeText, Waiting } from "./common";
 
 const SHOWN = 2000;
@@ -45,6 +46,13 @@ export function ArchiveView({ path, name, viewer }: Props) {
     );
   };
 
+  const columns: Column<(typeof found)[number]>[] = [
+    { id: "Name", className: "entry-name", cell: ({ entry }) => entry.name, td: ({ entry }) => ({ title: entry.name }) },
+    { id: "Size (bytes)", className: "num", cell: ({ entry }) => (entry.folder ? "folder" : entry.size.toLocaleString()) },
+    { id: "Modified", cell: ({ entry }) => timeText(entry.modified) },
+    { id: "Encrypted", cell: ({ entry }) => (entry.encrypted ? "yes" : "") },
+  ];
+
   return (
     <>
       <div className="viewer-bar">
@@ -60,21 +68,12 @@ export function ArchiveView({ path, name, viewer }: Props) {
       {data.encrypted && <p className="viewer-bar"><strong>Contains encrypted data.</strong> Encrypted entries may not open.</p>}
       {failed && <p className="error" role="alert">{failed}</p>}
       <div className="grid">
-        <table>
-          <thead><tr><th>Name</th><th>Size (bytes)</th><th>Modified</th><th>Encrypted</th></tr></thead>
-          <tbody>
-            {found.slice(0, SHOWN).map(({ entry, index }) => (
-              <tr key={index} className={entry.folder ? "muted" : "opens"} tabIndex={entry.folder ? undefined : 0}
-                title={entry.folder ? undefined : "Open"} onClick={() => open(entry, index)}
-                onKeyDown={(e) => e.key === "Enter" && open(entry, index)}>
-                <td className="entry-name" title={entry.name}>{entry.name}</td>
-                <td className="num">{entry.folder ? "folder" : entry.size.toLocaleString()}</td>
-                <td>{timeText(entry.modified)}</td>
-                <td>{entry.encrypted ? "yes" : ""}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable name="archive" columns={columns} rows={found.slice(0, SHOWN)} rowKey={({ index }) => index}
+          row={({ entry, index }) => ({
+            className: entry.folder ? "muted" : "opens", tabIndex: entry.folder ? undefined : 0,
+            title: entry.folder ? undefined : "Open", onClick: () => open(entry, index),
+            onKeyDown: (e) => e.key === "Enter" && open(entry, index),
+          })} />
         {found.length === 0 && <p className="note">{wanted ? "No entry matches." : "The archive is empty."}</p>}
       </div>
       {inner && viewer(inner.path, inner.from, () => setInner(undefined))}

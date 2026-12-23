@@ -1,7 +1,9 @@
 import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { api, type RegHit, type RegKey, type RegValue } from "../api";
 import { DecodeValue } from "../context";
+import { DataTable, type Column } from "../DataTable";
 import { tip } from "../DataView";
+import { Menu, type MenuEntry } from "../Menu";
 import { CopyButton, useBack, useTimeText, Waiting } from "./common";
 import { candidates, join, QUICK } from "./regpath";
 
@@ -10,7 +12,7 @@ const ROW = 22;
 const MAX_HITS = 500;
 
 type Node = { key: string; name: string; depth: number; open: boolean; leaf: boolean };
-type Menu = { x: number; y: number; items: [string, string | (() => void)][] };
+type Open = { x: number; y: number; items: MenuEntry[]; label: string; anchor?: HTMLElement };
 
 const lower = (s: string) => s.toLowerCase();
 
@@ -20,26 +22,12 @@ const lastKeys = new Map<string, string>();
 /** A value's data as the decoder should get it: without the hex copy of a number or the length note. */
 const bare = (data: string) => data.replace(/ \(0x[0-9a-f]+\)$| … \(\d+ bytes\)$/, "");
 
-function CopyMenu({ menu, onClose }: { menu: Menu; onClose: () => void }) {
+const copy = (label: string, text: string) => ({ label, run: () => void navigator.clipboard.writeText(text) });
+
+/** The shared menu as a layer of the viewer, so that Esc and Back close it and not the file. */
+function Layer({ menu, onClose }: { menu: Open; onClose: () => void }) {
   useBack(onClose);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    box.current?.querySelector("button")?.focus();
-    const outside = (e: Event) => !box.current?.contains(e.target as globalThis.Node) && onClose();
-    window.addEventListener("mousedown", outside, true);
-    return () => window.removeEventListener("mousedown", outside, true);
-  }, [onClose]);
-  return (
-    <div ref={box} className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 140) }}>
-      {menu.items.map(([label, item]) => (
-        <button key={label} onClick={() => {
-          if (typeof item === "string") navigator.clipboard.writeText(item);
-          else item();
-          onClose();
-        }}>{label}</button>
-      ))}
-    </div>
-  );
+  return <Menu x={menu.x} y={menu.y} items={menu.items} label={menu.label} anchor={menu.anchor} onClose={onClose} />;
 }
 
 /** A registry hive as a tree of keys and a table of values, as the file itself holds them. */
@@ -55,7 +43,7 @@ export function RegistryView({ path }: { path: string }) {
   const [controlSet, setControlSet] = useState("");
   const [words, setWords] = useState("");
   const [results, setResults] = useState<{ words: string; hits?: RegHit[]; error?: string }>();
-  const [menu, setMenu] = useState<Menu>();
+  const [menu, setMenu] = useState<Open>();
   const [scroll, setScroll] = useState(0);
   const timeText = useTimeText();
   const decode = useContext(DecodeValue);
@@ -65,7 +53,7 @@ export function RegistryView({ path }: { path: string }) {
   const searchTurn = useRef(0);
   const reveal = useRef(false);
   const tree = useRef<HTMLDivElement>(null);
-  const closeMenu = useMemo(() => () => setMenu(undefined), []);
+  const closeMenu = () => setMenu(undefined);
 
   const load = (key: string) => {
     const id = lower(key);
@@ -250,20 +238,35 @@ export function RegistryView({ path }: { path: string }) {
     e.preventDefault();
   };
 
-  const context = (e: MouseEvent, items: Menu["items"]) => {
+  const context = (e: MouseEvent, label: string, items: MenuEntry[]) => {
     e.preventDefault();
-    setMenu({ x: e.clientX, y: e.clientY, items });
+    setMenu({ x: e.clientX, y: e.clientY, label, items });
   };
+  /** Drops a menu under the pressed button; a second press closes it. */
+  const drop = (button: HTMLElement, label: string, items: MenuEntry[]) => {
+    const box = button.getBoundingClientRect();
+    setMenu(menu?.anchor === button ? undefined : { x: box.left, y: box.bottom + 2, label, items, anchor: button });
+  };
+  const copies = (v: RegValue) => [
+    copy("Data", v.data),
+    copy("Name", v.name),
+    !!v.note && copy("Decoded date", timeText(v.note).replace(/^as [^:]+: /, "")),
+    copy("Key path", selected ?? ""),
+  ];
   const valueMenu = (e: MouseEvent, v: RegValue) => {
     setValueName(v.name);
-    context(e, [
-      ["Copy data", v.data],
-      ["Copy name", v.name],
-      ...(v.note ? ([["Copy decoded date", timeText(v.note).replace(/^as [^:]+: /, "")]] as Menu["items"]) : []),
-      ["Copy key path", selected ?? ""],
-      ["Decode data", () => decode(bare(v.data))],
+    context(e, v.name, [
+      { label: "Copy", items: copies(v) },
+      { label: "Decode data", disabled: !v.data, run: () => decode(bare(v.data)) },
     ]);
   };
+
+  const columns: Column<RegValue>[] = [
+    { id: "Name", className: "reg-name", cell: (v) => v.name, td: (v) => ({ title: v.name }) },
+    { id: "Type", cell: (v) => v.kind },
+    { id: "Data", className: "reg-data", cell: (v) => v.data, td: (v) => ({ title: tip(v.data) }) },
+    { id: "Number read as date", cell: (v) => timeText(v.note) },
+  ];
 
   const root = loaded.get("");
   if (!root) return <Waiting error={error} />;
@@ -278,6 +281,13 @@ export function RegistryView({ path }: { path: string }) {
             spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} />
           <button>Go</button>
         </form>
+        {quick.length > 0 && (
+          <button type="button" aria-haspopup="menu" aria-expanded={menu?.label === "Common keys"}
+            onClick={(e) => drop(e.currentTarget, "Common keys",
+              quick.map(([label, place]) => ({ label, title: place, run: () => void go(place) })))}>
+            Common keys ▾
+          </button>
+        )}
         <CopyButton text={selected ?? ""} label="Copy path" disabled={!selected} />
         <form onSubmit={(e) => { e.preventDefault(); find(); }}>
           <input className="view-search" type="search" aria-label="Find in the hive" placeholder="Find a name or text value…"
@@ -285,14 +295,6 @@ export function RegistryView({ path }: { path: string }) {
           <button disabled={!words.trim()}>Find</button>
         </form>
       </div>
-      {quick.length > 0 && (
-        <div className="viewer-bar reg-quick" aria-label="Common keys">
-          {quick.map(([label, place]) => (
-            <button key={place} title={place} className={selected && lower(selected) === lower(place) ? "selected" : undefined}
-              onClick={() => go(place)}>{label}</button>
-          ))}
-        </div>
-      )}
       {root.dirty && (
         <p className="viewer-bar reg-dirty">
           <strong>Unsaved changes exist.</strong> These values are what the file itself holds; transaction logs are not applied,
@@ -315,7 +317,7 @@ export function RegistryView({ path }: { path: string }) {
                 style={{ paddingLeft: 6 + node.depth * 14 }}
                 onClick={() => { go(node.key); tree.current?.focus({ preventScroll: true }); }}
                 onDoubleClick={() => !node.leaf && toggle(node)}
-                onContextMenu={(e) => context(e, [["Copy key path", node.key], ["Copy key name", node.name]])}>
+                onContextMenu={(e) => context(e, node.name, [{ label: "Copy", items: [copy("Key path", node.key), copy("Key name", node.name)] }])}>
                 <span className="reg-twist" onClick={(e) => { e.stopPropagation(); if (!node.leaf) toggle(node); }}>
                   {node.leaf ? "" : node.open ? "▾" : "▸"}
                 </span>
@@ -331,21 +333,12 @@ export function RegistryView({ path }: { path: string }) {
             {busy && <span role="status">· Loading…</span>}
           </p>
           <div className="grid">
-            <table className="reg-values">
-              <thead><tr><th>Name</th><th>Type</th><th>Data</th><th>Number read as date</th></tr></thead>
-              <tbody>
-                {values.map((v, i) => (
-                  <tr key={i} id={v.name === valueName ? "reg-value" : undefined} className={v.name === valueName ? "selected" : undefined}
-                    tabIndex={0} onClick={() => setValueName(v.name)} onKeyDown={(e) => e.key === "Enter" && setValueName(v.name)}
-                    onContextMenu={(e) => valueMenu(e, v)}>
-                    <td title={v.name}>{v.name}</td>
-                    <td>{v.kind}</td>
-                    <td title={tip(v.data)}>{v.data}</td>
-                    <td>{timeText(v.note)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <DataTable name="registry-values" className="reg-values" columns={columns} rows={values}
+              row={(v) => ({
+                id: v.name === valueName ? "reg-value" : undefined, className: v.name === valueName ? "selected" : undefined,
+                tabIndex: 0, onClick: () => setValueName(v.name), onKeyDown: (e) => e.key === "Enter" && setValueName(v.name),
+                onContextMenu: (e) => valueMenu(e, v),
+              })} />
             {key && values.length === 0 && <p className="note">This key has no values.</p>}
           </div>
           {value && (
@@ -353,9 +346,11 @@ export function RegistryView({ path }: { path: string }) {
               <div className="row">
                 <strong>{value.name}</strong>
                 <span className="reason">{value.kind}</span>
-                <CopyButton text={value.name} label="Copy name" />
-                <CopyButton text={value.data} label="Copy data" />
-                <button disabled={!value.data} onClick={() => decode(bare(value.data))}>Decode</button>
+                <button aria-haspopup="menu" aria-expanded={menu?.label === "Copy value"}
+                  onClick={(e) => drop(e.currentTarget, "Copy value", copies(value))}>
+                  Copy ▾
+                </button>
+                <button disabled={!value.data} onClick={() => decode(bare(value.data))}>Decode data</button>
                 <button onClick={() => setValueName(undefined)}>Close</button>
               </div>
               <p>{value.data || "(empty)"}</p>
@@ -385,7 +380,7 @@ export function RegistryView({ path }: { path: string }) {
           </aside>
         )}
       </div>
-      {menu && <CopyMenu menu={menu} onClose={closeMenu} />}
+      {menu && <Layer key={`${menu.x} ${menu.y} ${menu.label}`} menu={menu} onClose={closeMenu} />}
     </>
   );
 }

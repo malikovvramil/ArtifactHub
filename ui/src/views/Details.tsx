@@ -1,5 +1,13 @@
 import { api } from "../api";
+import { DataTable, type Column } from "../DataTable";
 import { CopyButton, useLoad, useTimeText, Waiting } from "./common";
+
+const COLUMNS: Column<string[]>[] = [
+  { id: "Name", className: "detail-name", cell: ([name]) => name },
+  { id: "Value", className: "detail-value", cell: ([, value]) => value },
+  // No visible heading; the column menu calls it "Copy".
+  { id: "Copy", head: <span role="img" aria-label="Copy" />, cell: ([, value]) => <CopyButton text={value} /> },
+];
 
 /** Hashes, picture data and document properties. */
 export function DetailsView({ path }: { path: string }) {
@@ -14,18 +22,7 @@ export function DetailsView({ path }: { path: string }) {
         <CopyButton text={data.map(([name, value]) => `${name}: ${value}`).join("\n")} label="Copy all" />
       </div>
       <div className="grid">
-        <table className="details">
-          <thead><tr><th>Name</th><th>Value</th><th aria-label="Copy" /></tr></thead>
-          <tbody>
-            {data.map(([name, value], i) => (
-              <tr key={i}>
-                <td>{name}</td>
-                <td>{value}</td>
-                <td><CopyButton text={value} /></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <DataTable name="details" className="details" columns={COLUMNS} rows={data} />
       </div>
     </>
   );

@@ -1,0 +1,16 @@
+/* Column resizing, moving and fitting (DataTable.tsx). */
+th[data-col] { user-select: none; padding-right: 12px; }
+th .resizer { position: absolute; top: 0; bottom: 0; right: 0; width: 7px; cursor: col-resize; touch-action: none; border-right: 1px solid var(--line); }
+th .resizer:hover, th .resizer:active { border-right: 3px solid var(--accent); }
+th.drop-before { box-shadow: inset 3px 0 var(--accent); }
+th.drop-after { box-shadow: inset -3px 0 var(--accent); }
+th.fill, td.fill { padding-inline: 0; max-width: none; }
+table.measuring { width: auto !important; min-width: 0 !important; }
+table.measuring th, table.measuring td { width: auto !important; min-width: 0 !important; max-width: none !important; }
+table.measuring th.fill, table.measuring td.fill { display: none; }
+
+/* The data view: the export and dump message, and the ticks of the Values panel. */
+.note.message { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.note.message button { margin: 0; }
+.note button.name-link { margin: 0; }
+.facets .row input[type="checkbox"] { flex: none; }
