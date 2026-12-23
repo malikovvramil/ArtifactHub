@@ -5,7 +5,7 @@ use crate::case::Case;
 use crate::engine::Progress;
 use crate::evidence::{safe_relpath, unix_time};
 use crate::files::{self, Opened};
-use crate::{docs, stop};
+use crate::{databases, docs, stop};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::params;
 use serde::Serialize;
@@ -241,7 +241,7 @@ fn take(case: &Case, from: &Path, origin: &Path, name: &str, adding: &mut Adding
     let mut text = None;
     if size > MAX_SEARCHED {
         adding.problem(format!("{shown}: added, but too large for its text to be searched"));
-    } else if let Some(read) = words(&dest, file_name) {
+    } else if let Some(read) = databases::text_of(&dest, &case.folder.join("view").join("words"), 2_000_000).or_else(|| words(&dest, file_name)) {
         let mut chars = read.chars().filter(|c| *c != '\0');
         text = Some(chars.by_ref().take(MAX_CHARS).collect::<String>());
         if chars.next().is_some() {

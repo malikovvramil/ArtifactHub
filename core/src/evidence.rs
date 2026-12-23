@@ -271,6 +271,37 @@ impl Source {
         Ok(data)
     }
 
+    /// The first `count` bytes, without reading the rest of the file.
+    pub fn head(&self, item: &Item, count: usize) -> Result<Vec<u8>> {
+        struct Head(Vec<u8>, usize);
+        impl io::Write for Head {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                // Taking nothing once full stops the copy.
+                let take = data.len().min(self.1 - self.0.len());
+                self.0.extend_from_slice(&data[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut head = Head(Vec::new(), count);
+        let copied: Result<()> = (|| {
+            match self {
+                Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut head)?,
+                Source::Folder(root) => {
+                    io::copy(&mut io::Read::take(std::fs::File::open(root.join(&item.path))?, count as u64), &mut head)?;
+                }
+                Source::Disk(disk) => disk.copy_to(item.index, &mut head)?,
+            }
+            Ok(())
+        })();
+        if head.0.len() < count {
+            copied?;
+        }
+        Ok(head.0)
+    }
+
     pub fn extract(&self, item: &Item, dest: &Path) -> Result<Extracted> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;

@@ -343,7 +343,13 @@ fn needle(filter: &Filter, columns: &[String], long: &str) -> String {
 
 /// The SELECT behind both a page and an export, without LIMIT.
 fn select(query: &Query, name: &str, filter: &Filter) -> String {
-    let order = if query.source.columns.contains(&filter.sort) {
+    let order = order(query, name, filter);
+    let list: Vec<String> = query.source.columns.iter().map(|c| format!("CAST({} AS VARCHAR)", quote(c))).collect();
+    format!("SELECT {} FROM {} {} {order}", list.join(", "), query.source.from, query.clause)
+}
+
+fn order(query: &Query, name: &str, filter: &Filter) -> String {
+    if query.source.columns.contains(&filter.sort) {
         let c = quote(&filter.sort);
         let way = if filter.descending { "DESC" } else { "ASC" };
         // Numbers and times stored as text still sort by value.
@@ -352,9 +358,28 @@ fn select(query: &Query, name: &str, filter: &Filter) -> String {
         "ORDER BY ts_utc DESC, id DESC".into()
     } else {
         String::new()
-    };
-    let list: Vec<String> = query.source.columns.iter().map(|c| format!("CAST({} AS VARCHAR)", quote(c))).collect();
-    format!("SELECT {} FROM {} {} {order}", list.join(", "), query.source.from, query.clause)
+    }
+}
+
+/// The whole filtered timeline in screen order, cut into `slices` equal parts: the number of rows,
+/// and for each part what kinds of event it holds (slice, artifact, event type, log channel).
+pub fn overview(case: &Case, filter: &Filter, slices: i64) -> Result<(i64, Vec<(i64, String, String, String)>)> {
+    let query = prepare(case, "events", filter)?;
+    let total = count(case, &query)?;
+    if total == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let order = order(&query, "events", filter);
+    // Only a numbered event needs its channel, which is its path, to be told apart.
+    let sql = format!(
+        "SELECT DISTINCT (n * {slices}) // {total} AS slice, artifact, event_type, channel FROM (\
+         SELECT row_number() OVER ({order}) - 1 AS n, coalesce(artifact, '') AS artifact, coalesce(event_type, '') AS event_type, \
+         CASE WHEN event_type LIKE 'Event %' THEN coalesce(path, '') ELSE '' END AS channel FROM {} {}) ORDER BY slice",
+        query.source.from, query.clause
+    );
+    let mut stmt = case.db.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(&query.values), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok((total, rows.collect::<std::result::Result<_, _>>()?))
 }
 
 fn count(case: &Case, query: &Query) -> Result<i64> {
@@ -373,6 +398,7 @@ pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -
     let mut values = query.values.clone();
     let long = match name {
         "content" => Some("text"),
+        crate::databases::TABLE => Some("text"),
         crate::added::TABLE => Some("text"),
         crate::scripts::TABLE => Some(crate::scripts::TEXT),
         _ => None,
@@ -550,6 +576,22 @@ pub fn report(case: &Case) -> Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_follows_the_order_of_the_page() {
+        let (case, dir) = sample();
+        case.db.execute_batch(
+            "INSERT INTO events SELECT i, make_timestamp(2020, 1, 1, 0, 0, 0) + to_seconds(i), \
+             CASE WHEN i = 0 THEN 'Event 1102' ELSE 'File created' END, 'demo', NULL, 'Security', '', 'demo_t', i FROM range(100) t(i)",
+        ).unwrap();
+        let (total, cells) = overview(&case, &Filter::default(), 4).unwrap();
+        assert_eq!(total, 100);
+        // Newest first: the oldest row, the only numbered event, is in the last quarter.
+        assert_eq!(cells.iter().filter(|c| c.2 == "Event 1102").collect::<Vec<_>>(), [&(3, "demo".into(), "Event 1102".into(), "Security".into())]);
+        assert_eq!(cells.iter().filter(|c| c.2 == "File created").map(|c| c.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        drop(case);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn formulas_and_markup_are_neutralised() {

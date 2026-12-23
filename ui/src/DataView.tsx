@@ -10,6 +10,7 @@ import { useVt } from "./vt";
 import { Online } from "./Online";
 import { follows } from "./StreamView";
 import { readable, scriptOf, SCRIPTS } from "./ScriptView";
+import { Minimap, SLICES } from "./Minimap";
 import { arrange, DataTable, Layer, useLayout, type Column } from "./DataTable";
 import { Menu, MenuButton, type MenuEntry } from "./Menu";
 
@@ -52,6 +53,8 @@ type Props = {
   onDeselect?: () => void;
   /** A class to add to a row. */
   rowClass?: (row: Record<string, string>) => string | undefined;
+  /** The timeline only: shows the coloured strip of the whole list, with this as its tooltip. */
+  minimap?: string;
   /** Controls of its own at the end of the toolbar's row. */
   toolbar?: React.ReactNode;
   /** Entries of the screen's own in the View and Export menus. */
@@ -70,7 +73,7 @@ type Marks = { rows: number[]; from?: number; last?: number };
 const NONE: Marks = { rows: [] };
 
 /** A filterable, sortable, paged view of one table; the database does the work. */
-export function DataView({ source, initial, hide = [], extra, onError, onSelect, onDeselect, rowClass, toolbar, viewItems = [], exportItems = [], onViewClick, notice }: Props) {
+export function DataView({ source, initial, hide = [], extra, onError, onSelect, onDeselect, rowClass, minimap, toolbar, viewItems = [], exportItems = [], onViewClick, notice }: Props) {
   const fresh = initial && !used.has(initial);
   const [filter, setFilter] = useState<Filter>(() => (fresh ? { ...EMPTY, ...initial } : views.get(source)?.filter ?? { ...EMPTY, ...initial }));
   const [offset, setOffset] = useState(() => (fresh ? 0 : views.get(source)?.offset ?? 0));
@@ -89,6 +92,9 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const [message, setMessage] = useState<{ text: string; files?: string[] }>();
   const [exporting, setExporting] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  // A row asked for on a page that is still to be loaded.
+  const wanted = useRef<number>(undefined);
   const search = useContext(SearchEverywhere);
   const trace = useContext(Trace);
   const openFile = useContext(OpenFile);
@@ -149,6 +155,10 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           // The list can have shrunk under a remembered page.
           if (p.total > 0 && offset >= p.total) return setOffset(0);
           setData(p);
+          const index = wanted.current;
+          wanted.current = undefined;
+          // Once the new rows are on screen.
+          if (index !== undefined) requestAnimationFrame(() => showRow(index));
           setBusy(false);
           clearMarks();
           onError("");
@@ -317,7 +327,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
 
   // These cells hold only a piece of the text (query.rs `page`), so nothing filters or copies them.
   const cut = (column: string) =>
-    (source === SCRIPTS && column === "Script") || ((source === "content" || source === "added_files") && column === "text");
+    (source === SCRIPTS && column === "Script") || ((source === "content" || source === "added_files" || source === "database_rows") && column === "text");
 
   const openMenu = (x: number, y: number, column: string, row: (string | null)[]) => {
     if (!data) return;
@@ -402,6 +412,16 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   // The Columns panel lists them in the order the table shows them.
   const listedColumns = arrange(all.map(([c]) => c), layout.order).flatMap((name) => all.filter(([c]) => c === name));
   const total = data?.total ?? 0;
+  const showRow = (index: number) => {
+    const line = grid.current?.querySelectorAll("tbody tr")[index - offset];
+    line?.scrollIntoView({ block: "center" });
+  };
+  const jump = (index: number) => {
+    const start = Math.floor(index / size) * size;
+    if (index >= offset && index < offset + (data?.rows.length ?? 0)) return showRow(index);
+    wanted.current = index;
+    setOffset(start);
+  };
   const marked = new Set(marks.rows);
   const last = Math.max(0, Math.floor((total - 1) / size) * size);
   const keepEmpty = (on: boolean) => {
@@ -473,7 +493,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         )}
       </div>
       <div className="body">
-        <div className="grid">
+        <div className="grid" ref={grid}>
           <DataTable layout={layout} columns={columns} rows={data?.rows ?? []}
             row={(row, r) => ({
               className: [marked.has(r) && "selected", rowClass?.(rowOf(row))].filter(Boolean).join(" ") || undefined,
@@ -507,6 +527,10 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             })} />
           {data && total === 0 && !busy && <p className="note">No rows match.</p>}
         </div>
+        {minimap && rowClass && data && (
+          <Minimap asked={JSON.stringify([full(filter), version])} load={() => api.timelineOverview(full(filter), SLICES)}
+            colour={rowClass} grid={grid} offset={offset} total={total} title={minimap} onJump={jump} />
+        )}
         {choosing && (
           <div className="facets">
             <label className="check">

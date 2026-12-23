@@ -6,6 +6,7 @@ pub mod case;
 pub mod chain;
 pub mod content;
 pub mod correlate;
+pub mod databases;
 pub mod defs;
 pub mod disk;
 pub mod docs;
