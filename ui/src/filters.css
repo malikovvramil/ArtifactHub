@@ -1,0 +1,9 @@
+/* Search and times give way first, so that the toolbar stays on one line from 1280px up. */
+.filters .row .search { flex: 2 1 0; min-width: 120px; }
+.filters .row input.time { flex: 1 1 160px; min-width: 130px; max-width: 200px; }
+
+/* A switched-off condition stays in place, dimmed. */
+.filters .row input[type="checkbox"] { flex: none; }
+.filters .condition.off > select,
+.filters .condition.off > input:not([type="checkbox"]) { opacity: 0.5; }
+.filters .invert:disabled { visibility: hidden; }

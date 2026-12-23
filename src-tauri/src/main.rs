@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use artifacthub_core::anyhow::{self, bail, Context as _};
+use artifacthub_core::added;
+use artifacthub_core::ioc;
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, ingest, memory, mhr, query, samples, stop, toolmgr, virustotal, web};
+use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, ingest, memory, mhr, pcap, query, samples, scripts, stop, toolmgr, traffic, virustotal, web, zeek};
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -135,7 +137,17 @@ fn steady_timeline() -> anyhow::Result<MutexGuard<'static, bool>> {
 
 #[tauri::command]
 fn default_case_folder() -> String {
-    toolmgr::home().join("cases").join("NewCase").to_string_lossy().into_owned()
+    // The first of NewCase, NewCase 2, ... that holds no case, so a new one is never mixed into an old one.
+    let cases = toolmgr::home().join("cases");
+    let free = (1..1000)
+        .map(|n| cases.join(if n == 1 { "NewCase".to_string() } else { format!("NewCase {n}") }))
+        .find(|folder| !Case::exists(folder));
+    free.unwrap_or_else(|| cases.join("NewCase")).to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+fn case_exists(folder: String) -> bool {
+    Case::exists(&PathBuf::from(folder))
 }
 
 /// `create`: make a case when the folder holds none; Open does not, so a mistyped path is told.
@@ -147,7 +159,7 @@ async fn open_case(app: State<'_, App>, folder: String, create: bool) -> Answer<
         let _running = running;
         let folder = PathBuf::from(folder);
         if !create && !Case::exists(&folder) {
-            bail!("there is no case in {}: Scan or Analyse memory makes one", folder.display());
+            bail!("there is no case in {}: Scan, Analyse memory or capture, or Import Zeek logs makes one", folder.display());
         }
         let wanted = std::path::absolute(&folder)?;
         // The case already open is kept, as something may still be reading it; unless its
@@ -157,6 +169,8 @@ async fn open_case(app: State<'_, App>, folder: String, create: bool) -> Answer<
             *lock(&app.reader) = None;
             *lock(&app.case) = None;
             let case = Case::open(&folder)?;
+            // A case parsed by an earlier version has no execution chain yet; a failure must not keep it shut.
+            let _ = artifacthub_core::chain::ensure(&case);
             *lock(&app.reader) = Some(case.another()?);
             *lock(&app.case) = Some(case);
         }
@@ -164,6 +178,8 @@ async fn open_case(app: State<'_, App>, folder: String, create: bool) -> Answer<
         *lock(&ingest::REBUILDING) = false;
         let guard = lock(&app.reader);
         let case = guard.as_ref().context("open a case first")?;
+        // A case parsed by an earlier version has no script table yet; opening does not fail on it.
+        let _ = scripts::ensure(case);
         let evidence = case.db.query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get::<_, String>(0));
         Ok(evidence.unwrap_or_default())
     })
@@ -182,6 +198,17 @@ struct Found {
     name: String,
     count: usize,
     optional: bool,
+}
+
+/// Take files or folders from outside the evidence into the case.
+#[tauri::command]
+async fn add_files(app: State<'_, App>, handle: AppHandle, paths: Vec<String>) -> Answer<added::Added> {
+    job(app, move |case, _| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        added::add(case, &paths, &report)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -237,6 +264,43 @@ async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagef
     .await
 }
 
+/// What the network tables of the open case came from, empty when there are none, and whether
+/// that was Zeek's logs rather than a capture.
+#[tauri::command]
+async fn case_pcap(app: State<'_, App>) -> Answer<(String, bool)> {
+    with_case(app, |case| {
+        let path = case.db.query_row("SELECT value FROM info WHERE key = 'pcap'", [], |r| r.get::<_, String>(0)).unwrap_or_default();
+        Ok((path, zeek::imported(case)))
+    })
+    .await
+}
+
+/// Returns what went wrong without stopping the run.
+#[tauri::command]
+async fn pcap_run(app: State<'_, App>, handle: AppHandle, path: String) -> Answer<Vec<String>> {
+    job(app, move |case, _| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        pcap::run(case, &PathBuf::from(path), &report)
+    })
+    .await
+}
+
+/// Returns what went wrong without stopping the run.
+#[tauri::command]
+async fn zeek_run(app: State<'_, App>, handle: AppHandle, path: String) -> Answer<Vec<String>> {
+    job(app, move |case, _| {
+        let report = |m: &str| drop(handle.emit("progress", m));
+        zeek::run(case, &PathBuf::from(path), &report)
+    })
+    .await
+}
+
+/// One conversation of the case's capture, followed from end to end.
+#[tauri::command]
+async fn pcap_follow(app: State<'_, App>, protocol: String, number: u32) -> Answer<traffic::Stream> {
+    with_own_case(app, move |case, _| traffic::follow(case, &protocol, number)).await
+}
+
 /// Dump from the memory image and set what came out aside as samples.
 #[tauri::command]
 async fn memory_dump(app: State<'_, App>, kind: String, value: String, offline: bool) -> Answer<Vec<String>> {
@@ -258,7 +322,13 @@ async fn samples_list(app: State<'_, App>) -> Answer<Vec<samples::Sample>> {
 #[tauri::command]
 async fn sample_add(app: State<'_, App>, path: String) -> Answer<()> {
     with_own_case(app, move |case, viewer| {
-        let origin = if path.starts_with("case:") { "file made by the case" } else { "disk file" };
+        let origin = if path.starts_with(added::ROOT) {
+            "file added to the case"
+        } else if path.starts_with("case:") {
+            "file made by the case"
+        } else {
+            "disk file"
+        };
         samples::add(case, viewer, &path, origin)
     })
     .await
@@ -366,8 +436,8 @@ async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: 
 }
 
 #[tauri::command]
-async fn facets(app: State<'_, App>, name: String, column: String, filter: query::Filter) -> Answer<Vec<(String, i64)>> {
-    with_case(app, move |case| query::facets(case, &name, &column, &filter)).await
+async fn facets(app: State<'_, App>, name: String, column: String, filter: query::Filter, find: String, rarest: bool) -> Answer<Vec<(String, i64)>> {
+    with_case(app, move |case| query::facets_found(case, &name, &column, &filter, &find, rarest)).await
 }
 
 #[tauri::command]
@@ -399,11 +469,37 @@ async fn raw_row(app: State<'_, App>, event: i64) -> Answer<Vec<(String, Option<
     with_case(app, move |case| query::raw_row(case, event)).await
 }
 
+/// The whole text of one PowerShell script; the table's pages carry only a piece of it.
+#[tauri::command]
+async fn script_text(app: State<'_, App>, block: String, process: String, computer: String) -> Answer<String> {
+    with_case(app, move |case| scripts::text(case, &block, &process, &computer)).await
+}
+
 #[tauri::command]
 async fn set_tag(app: State<'_, App>, event: i64, tag: String, note: String) -> Answer<()> {
     with_case(app, move |case| {
         let _steady = steady_timeline()?;
         query::set_tag(case, event, &tag, &note)
+    })
+    .await
+}
+
+/// Read the whole case for URLs, domains, addresses and hashes. Returns how many were listed.
+#[tauri::command]
+async fn ioc_build(app: State<'_, App>, handle: AppHandle) -> Answer<usize> {
+    job(app, move |case, _| ioc::build(case, &|m| drop(handle.emit("progress", m)))).await
+}
+
+#[tauri::command]
+async fn ioc_page(app: State<'_, App>, filter: ioc::Filter, offset: i64, limit: i64) -> Answer<ioc::Page> {
+    with_case(app, move |case| ioc::page(case, &filter, offset.max(0), limit.clamp(1, 5000))).await
+}
+
+#[tauri::command]
+async fn ioc_export(app: State<'_, App>, filter: ioc::Filter) -> Answer<(String, u64)> {
+    with_case(app, move |case| {
+        let (path, rows) = ioc::export(case, &filter)?;
+        Ok((path.to_string_lossy().into_owned(), rows))
     })
     .await
 }
@@ -544,12 +640,13 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, cancel, scan, run, memory_plugins, case_memory, memory_run, memory_dump, samples_list, sample_add, sample_remove,
-            samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, set_tag,
+            default_case_folder, case_exists, add_files, open_case,cancel, scan, run, memory_plugins, case_memory, memory_run, memory_dump, case_pcap, pcap_run, zeek_run, pcap_follow, samples_list, sample_add, sample_remove,
+            samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, script_text, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
             vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,
-            mb_has_key, mb_set_key, mb_forget_key, mb_file, mhr_file
+            mb_has_key, mb_set_key, mb_forget_key, mb_file, mhr_file,
+            ioc_build, ioc_page, ioc_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArtifactHub");

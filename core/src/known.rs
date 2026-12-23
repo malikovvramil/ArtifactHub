@@ -15,6 +15,129 @@ const BUILTIN: &str = r"^((\.|c:|sysvol|\[root\]|/device/harddiskvolume[0-9]+|/?
 /// Where the user's own files live, however the evidence folder was laid out above it.
 const PROFILE: &str = r"^.*?(users/|documents and settings/|\$recycle\.bin/)";
 
+/// Domains their vendor alone publishes under, busy with updates, telemetry and certificate
+/// checks. No hosting, mail or file sharing service is here: those are where malware hides.
+pub(crate) const VENDORS: &str = r"microsoft\.com|windows\.com|windowsupdate\.com|msftconnecttest\.com|msftncsi\.com|microsoftonline\.com|office\.com|office\.net|office365\.com|msn\.com|bing\.com|msedge\.net|gvt1\.com|gvt2\.com|gstatic\.com|update\.googleapis\.com|safebrowsing\.googleapis\.com|apple\.com|firefox\.com|mozilla\.com|digicert\.com|sectigo\.com|lencr\.org|pki\.goog";
+/// Under a vendor domain, but it reads and writes anyone's files, so it has carried stolen ones.
+const NOT_VENDOR: &str = "graph.microsoft.com";
+/// Finding names and devices on the local network.
+const DISCOVERY_PORTS: &str = "'67', '68', '123', '137', '138', '546', '547', '1900', '5353', '5355'";
+
+/// The examiner's lines of one kind, such as "domain:example.com".
+fn listed<'a>(rules: &'a [String], kind: &'a str) -> impl Iterator<Item = &'a str> {
+    rules.iter().filter_map(move |r| r.trim().strip_prefix(kind)).map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// SQL that is true for the rows of a capture table that are everyday traffic, or None when the
+/// table is shown whole. Rows are never noise when memory or the event logs also name their
+/// address, or their conversation carried a file or a password. A name in traffic can be forged,
+/// which is why this only hides and says how much.
+fn noise(case: &Case, table: &str, rules: &[String], values: &mut Vec<String>) -> Result<Option<String>> {
+    if !matches!(table, "pcap_conversations" | "pcap_remote" | "pcap_dns" | "pcap_tls" | "pcap_http" | "pcap_content") {
+        return Ok(None);
+    }
+    let tables = tool_tables(case)?;
+    let has = |name: &str| tables.iter().any(|t| t == name);
+    if !has(table) {
+        return Ok(None);
+    }
+    let value = |column: &str| format!("lower({})", text(column));
+    // Every name of the cell has to be a known one.
+    let domain = |expr: String, values: &mut Vec<String>| {
+        let own: Vec<String> = listed(rules, "domain:").map(|d| d.trim_start_matches("*.").to_lowercase()).collect();
+        let all: Vec<String> = [VENDORS.to_string()].into_iter().chain(own.iter().map(|d| regex::escape(d))).collect();
+        let one = format!(r"([a-z0-9_-]+\.)*({})\.?", all.join("|"));
+        values.push(format!("^{one}(, {one})*$"));
+        let mut test = format!("regexp_matches({expr}, ?)");
+        if !own.iter().any(|d| d == NOT_VENDOR) {
+            test = format!("({test} AND NOT contains({expr}, '{NOT_VENDOR}'))");
+        }
+        test
+    };
+    let address = |columns: &[&str], values: &mut Vec<String>| {
+        let mut tests = Vec::new();
+        for column in columns {
+            for ip in listed(rules, "ip:") {
+                tests.push(format!("{} = ?", value(column)));
+                values.push(ip.to_lowercase());
+            }
+        }
+        if tests.is_empty() { "false".to_string() } else { tests.join(" OR ") }
+    };
+    let (noisy, addresses): (String, &[&str]) = match table {
+        "pcap_conversations" => {
+            let discovery = format!(
+                "(upper({p}) = 'UDP' AND {port} IN ({DISCOVERY_PORTS})) OR upper({p}) IN ('IGMP', 'ICMPV6') OR regexp_matches({to}, '^(22[4-9]|23[0-9])\\.|^ff[0-9a-f]{{2}}:|^255\\.255\\.255\\.255$')",
+                p = text("Protocol"),
+                port = text("DestinationPort"),
+                to = value("Destination"),
+            );
+            let named = domain(value("Names"), values);
+            let own = address(&["Source", "Destination"], values);
+            (format!("{discovery} OR {named} OR {own}"), &["Source", "Destination"])
+        }
+        "pcap_remote" => {
+            let named = domain(value("Names"), values);
+            let own = address(&["Address"], values);
+            (format!("{named} OR {own}"), &["Address"])
+        }
+        "pcap_dns" => {
+            let local = format!(r"regexp_matches({}, '\.(local|arpa)\.?$')", value("Query"));
+            let named = domain(value("Query"), values);
+            let own = address(&["Server"], values);
+            (format!("{local} OR {named} OR {own}"), &["Client", "Server"])
+        }
+        "pcap_tls" => {
+            let named = domain(value("ServerName"), values);
+            let own = address(&["Server"], values);
+            (format!("{named} OR {own}"), &["Client", "Server"])
+        }
+        "pcap_http" => {
+            let named = domain(format!("regexp_replace({}, ':[0-9]+$', '')", value("Host")), values);
+            let own = address(&["Server"], values);
+            (format!("({named} AND {} = '') OR {own}", text("FileName")), &["Client", "Server"])
+        }
+        // The text of a conversation goes when the conversation does.
+        _ => {
+            let talk = match noise(case, "pcap_conversations", rules, values)? {
+                Some(sql) => format!("{f} <> '' AND {f} IN (SELECT {f} FROM pcap_conversations WHERE {sql})", f = text("WiresharkFilter")),
+                None => "false".to_string(),
+            };
+            (talk, &["Source", "Destination"])
+        }
+    };
+    let mut keep = Vec::new();
+    if has("pcap_remote") {
+        let flagged = format!("coalesce({}, '') <> '' OR coalesce({}, '') <> ''", quote("In memory"), quote("In event logs"));
+        for column in addresses {
+            keep.push(format!("{} NOT IN (SELECT lower(Address) FROM pcap_remote WHERE {flagged})", value(column)));
+        }
+    }
+    let carried = ["pcap_files", "pcap_credentials"].into_iter().filter(|t| has(t));
+    if table == "pcap_remote" {
+        for other in carried {
+            let columns: &[&str] = if other == "pcap_files" { &["Source", "Destination"] } else { &["Client", "Server"] };
+            for column in columns {
+                keep.push(format!("{} NOT IN (SELECT {} FROM {other})", value("Address"), value(column)));
+            }
+        }
+    } else if table != "pcap_dns" {
+        for other in carried {
+            keep.push(format!("({f} = '' OR {f} NOT IN (SELECT {f} FROM {other}))", f = text("WiresharkFilter")));
+        }
+        // Rows from Zeek logs name no stream, so there a file between the same two addresses counts.
+        if has("pcap_files") {
+            let [a, b] = addresses else { unreachable!("every table here has two sides") };
+            let (a, b) = (value(a), value(b));
+            let pair = |x: &str, y: &str| format!("SELECT {} || ' ' || {} FROM pcap_files WHERE {} = ''", value(x), value(y), text("WiresharkFilter"));
+            let pairs = format!("{} UNION {}", pair("Source", "Destination"), pair("Destination", "Source"));
+            keep.push(format!("({f} <> '' OR coalesce({a} || ' ' || {b}, '') NOT IN ({pairs}))", f = text("WiresharkFilter")));
+        }
+    }
+    keep.insert(0, format!("({noisy})"));
+    Ok(Some(keep.join(" AND ")))
+}
+
 /// SQL for a path in lower case with "/".
 fn plain(expr: &str) -> String {
     format!(r"replace(lower({expr}), '\', '/')")
@@ -47,8 +170,12 @@ fn subject(columns: &[String]) -> Option<String> {
 /// SQL that is true for the rows to keep, or None when this table is shown whole.
 /// `rules` are the examiner's own lines: a folder or full path, or "name:file.exe".
 pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], values: &mut Vec<String>) -> Result<Option<String>> {
+    // Traffic is judged by who it went to, not by any path.
+    if table.starts_with("pcap_") {
+        return Ok(noise(case, table, rules, values)?.map(|n| format!("NOT coalesce({n}, false)")));
+    }
     // A shortcut to a system program says what the user did, and its arguments can say more.
-    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table == "mhr_hashes" || table == "bazaar_hashes" || table.starts_with("lecmd") || table.starts_with("jlecmd") {
+    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table == "mhr_hashes" || table == "bazaar_hashes" || table.starts_with("pcap_") || table.starts_with("lecmd") || table.starts_with("jlecmd") {
         return Ok(None);
     }
     let Some(subject) = subject(columns) else { return Ok(None) };
@@ -57,7 +184,7 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
     let placed = if table == "events" { format!("contains({raw}, '/')") } else { format!("{path} <> ''") };
     let mut known = vec![format!("regexp_matches({raw}, '{BUILTIN}')")];
     for rule in rules.iter().map(|r| r.trim()) {
-        if rule.is_empty() || rule.starts_with('#') {
+        if rule.is_empty() || rule.starts_with('#') || rule.starts_with("domain:") || rule.starts_with("ip:") {
             continue;
         }
         if let Some(name) = rule.strip_prefix("name:").map(str::trim) {
@@ -91,6 +218,8 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
     if table == "events" {
         hide.push("coalesce(tag, '') = '' AND coalesce(note, '') = ''".into());
         hide.push("coalesce(artifact, '') NOT IN ('LECmd', 'JLECmd')".into());
+        // A URL that looks like a Windows folder is still traffic.
+        hide.push("NOT starts_with(coalesce(artifact, ''), 'Network:')".into());
     }
     if tool_tables(case)?.iter().any(|t| t == "hidden_content") && columns_of(case, "hidden_content")?.iter().any(|c| c == "path") {
         let flagged = profile_key(&text("path"));
@@ -137,7 +266,23 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
             ));
         }
     }
-    Ok(Some(format!("NOT coalesce({}, false)", hide.join(" AND "))))
+    let mut kept = format!("NOT coalesce({}, false)", hide.join(" AND "));
+    if table == "events" {
+        // Network events follow the rows they were made from.
+        let mut everyday = Vec::new();
+        for source in ["pcap_conversations", "pcap_dns", "pcap_tls", "pcap_http"] {
+            if let Some(sql) = noise(case, source, rules, values)? {
+                everyday.push(format!("(source_table = '{source}' AND source_row IN (SELECT rowid FROM {source} WHERE {sql}))"));
+            }
+        }
+        if !everyday.is_empty() {
+            kept = format!(
+                "{kept} AND NOT coalesce(coalesce(tag, '') = '' AND coalesce(note, '') = '' AND ({}), false)",
+                everyday.join(" OR ")
+            );
+        }
+    }
+    Ok(Some(kept))
 }
 
 #[cfg(test)]
@@ -187,6 +332,44 @@ mod tests {
         assert_eq!(shown(&case, "demo_t", &["C:\\", "Users/b", "# note", "", "name:", r"D:\Users\bo"]).len(), left.len());
         assert_eq!(shown(&case, "demo_t", &[r"C:\Users\bo\"]).len(), left.len() - 1);
         assert_eq!(shown(&case, "demo_t", &["name:Z.DLL"]).len(), left.len() - 1);
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn everyday_traffic_is_left_out_and_anything_flagged_stays() {
+        let (case, dir) = open("noise", r#"
+            CREATE TABLE pcap_conversations(Protocol VARCHAR, "Source" VARCHAR, "Destination" VARCHAR, DestinationPort VARCHAR,
+              Names VARCHAR, WiresharkFilter VARCHAR);
+            INSERT INTO pcap_conversations VALUES
+              ('UDP', '10.0.0.5', '239.255.255.250', '1900', NULL, 'udp.stream == 0'),
+              ('TCP', '10.0.0.5', '203.0.113.1', '443', 'www.microsoft.com, c.msn.com', 'tcp.stream == 1'),
+              ('TCP', '10.0.0.5', '203.0.113.2', '443', 'microsoft.com.evil.example', 'tcp.stream == 2'),
+              ('TCP', '10.0.0.5', '203.0.113.3', '443', 'graph.microsoft.com', 'tcp.stream == 3'),
+              ('TCP', '10.0.0.5', '203.0.113.4', '443', 'update.microsoft.com', 'tcp.stream == 4'),
+              ('TCP', '10.0.0.5', '203.0.113.5', '80', 'download.windowsupdate.com', 'tcp.stream == 5'),
+              ('TCP', '10.0.0.5', '203.0.113.6', '80', 'mine.example, www.bing.com', 'tcp.stream == 6'),
+              ('TCP', '10.0.0.5', '203.0.113.7', '4444', NULL, 'tcp.stream == 7'),
+              ('TCP', '10.0.0.5', '203.0.113.8', '80', 'www.bing.com', NULL),
+              ('TCP', '10.0.0.5', '203.0.113.9', '80', 'www.bing.com', NULL);
+            CREATE TABLE pcap_remote(Address VARCHAR, Names VARCHAR, "In memory" VARCHAR, "In event logs" VARCHAR);
+            INSERT INTO pcap_remote VALUES ('203.0.113.4', 'update.microsoft.com', 'a.exe (4)', NULL);
+            CREATE TABLE pcap_files("Source" VARCHAR, "Destination" VARCHAR, WiresharkFilter VARCHAR);
+            INSERT INTO pcap_files VALUES ('203.0.113.5', '10.0.0.5', 'tcp.stream == 5'), ('203.0.113.8', '10.0.0.5', NULL);
+            INSERT INTO events(id, artifact, source_table, source_row) SELECT rowid, 'Network: conversations', 'pcap_conversations', rowid FROM pcap_conversations;
+        "#);
+        let left = |rules: &[&str]| -> Vec<String> {
+            let filter = Filter { hide_known: true, known: rules.iter().map(|r| r.to_string()).collect(), ..Filter::default() };
+            let result = page(&case, "pcap_conversations", &filter, 0, 100).unwrap();
+            let at = result.columns.iter().position(|c| c == "Destination").unwrap();
+            let events = page(&case, "events", &filter, 0, 100).unwrap().total;
+            assert_eq!(events, result.total, "the timeline follows the table");
+            result.rows.iter().map(|r| r[at].clone().unwrap_or_default().replace("203.0.113.", "")).collect()
+        };
+        // Look-alikes, the file service, what memory names, what carried a file and the unnamed stay.
+        assert_eq!(left(&[]), ["2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(left(&["domain:mine.example"]), ["2", "3", "4", "5", "7", "8"]);
+        assert_eq!(left(&["ip:203.0.113.7", "domain:graph.microsoft.com"]), ["2", "4", "5", "6", "8"]);
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -394,20 +394,338 @@ export function encodeText(input: string): Reading[] {
   return out;
 }
 
-/** "0x5A" or "90"; null when it is not one byte. */
-export function parseKey(text: string): number | null {
+/** The key's bytes: "90" or "0x5A" is one byte, longer 0x... is several, and anything else is the
+ *  text itself, repeated over the data. Null when there is no usable key. */
+export function parseKey(text: string): Uint8Array | null {
   const key = text.trim();
-  return /^(0x[0-9a-f]{1,2}|\d{1,3})$/i.test(key) && Number(key) <= 255 ? Number(key) : null;
+  if (!key) return null;
+  if (/^\d{1,3}$/.test(key) && Number(key) <= 255) return Uint8Array.of(Number(key));
+  if (/^0x/i.test(key)) {
+    const digits = key.slice(2);
+    if (!/^[0-9a-f]+$/i.test(digits)) return null;
+    return parseHex(digits.length % 2 ? `0${digits}` : digits);
+  }
+  return utf8(key);
 }
 
 /** XOR over the bytes when the input is hex, else over its UTF-8 bytes. */
-export function xor(input: string, key: number): Reading[] {
-  const bytes = (parseHex(input) ?? utf8(input)).map((b) => b ^ key);
-  if (!bytes.length) return [];
-  const label = `XOR 0x${hex2(key)}`;
+export function xor(input: string, key: Uint8Array): Reading[] {
+  const bytes = (parseHex(input) ?? utf8(input)).map((b, i) => b ^ key[i % key.length]);
+  if (!bytes.length || !key.length) return [];
+  const label = key.length === 1 ? `XOR 0x${hex2(key[0])}` : `XOR with ${key.length}-byte key`;
   const readable = asText(bytes, "utf-8") ?? Array.from(bytes, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : "·")).join("");
   return [
     { name: `${label} → text`, value: readable },
     { name: `${label} → bytes`, value: toHex(bytes) },
   ];
+}
+
+// ---------- layer by layer ----------
+// The input is hostile: it is only ever cut up and converted, never run, and every size is bounded.
+
+export type Layer = { name: string; value: string };
+
+export const MAX_CHARS = 16_000_000;
+const MAX_BYTES = 8_000_000;
+const MAX_LAYERS = 8;
+
+type Format = "gzip" | "deflate" | "deflate-raw";
+
+/** Null when the bytes are not such a stream. Output past the limit is cut off, so a bomb stays small. */
+async function inflate(bytes: Uint8Array, format: Format): Promise<Uint8Array | null> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    const reader = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream(format)).getReader();
+    while (size < MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+    }
+    if (size >= MAX_BYTES) await reader.cancel();
+  } catch {
+    return null;
+  }
+  const out = new Uint8Array(Math.min(size, MAX_BYTES));
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk.subarray(0, out.length - at), at);
+    at = Math.min(out.length, at + chunk.length);
+  }
+  return out;
+}
+
+function readText(bytes: Uint8Array): [string, string] | null {
+  const narrow = asText(bytes, "utf-8");
+  if (narrow !== null) return [narrow, "UTF-8"];
+  const wide = asText(bytes, "utf-16le");
+  return wide === null ? null : [wide, "UTF-16LE"];
+}
+
+/** What a run of bytes holds: text, compressed text, or a program. */
+async function unpack(bytes: Uint8Array, from: string): Promise<(Layer & { binary?: boolean }) | null> {
+  const magic: Format | null = bytes[0] === 0x1f && bytes[1] === 0x8b ? "gzip"
+    : bytes[0] === 0x78 && [0x01, 0x5e, 0x9c, 0xda].includes(bytes[1]) ? "deflate" : null;
+  const plain = magic ? null : readText(bytes);
+  if (plain) return { name: `${from} → text (${plain[1]})`, value: plain[0] };
+  // PowerShell's DeflateStream writes no header, so it can only be tried.
+  const format = magic ?? "deflate-raw";
+  const out = await inflate(bytes, format);
+  if (out?.length) {
+    const text = readText(out);
+    const cut = out.length === MAX_BYTES ? ", cut off" : "";
+    if (text) return { name: `${from} → ${format} → text (${text[1]}${cut})`, value: text[0] };
+    if (magic) return { name: `${from} → ${format} → bytes (${out.length}${cut})`, value: toHex(out.subarray(0, 512)), binary: true };
+  }
+  const kind = bytes[0] === 0x4d && bytes[1] === 0x5a ? "Windows program (MZ)" : bytes[0] === 0x50 && bytes[1] === 0x4b ? "ZIP archive" : null;
+  return kind ? { name: `${from} → ${kind}, ${bytes.length} bytes, first 512 shown`, value: toHex(bytes.subarray(0, 512)), binary: true } : null;
+}
+
+/** A script's strings put back together: 'ht'+'tp' and cmd's ^ are only there to be missed. */
+const joined = (text: string) => text.replace(/(["'])[ \t]{0,8}\+[ \t]{0,8}\1/g, "").replace(/\^(?=[^\s^])/g, "");
+
+/** .Replace('!','4'), -replace '!','4' and .split('!').join('4'), taken literally. */
+function substitutions(text: string): [string, string][] {
+  const q = `(?:'([^'\\r\\n]{0,16})'|"([^"\\r\\n]{0,16})")`;
+  const call = new RegExp(`(?:\\.replace(?:all)?\\s*\\(\\s*${q}\\s*,\\s*${q}|-[ci]?replace\\s*${q}\\s*,\\s*${q}|\\.split\\s*\\(\\s*${q}\\s*\\)\\s*\\.join\\s*\\(\\s*${q})`, "gi");
+  const found: [string, string][] = [];
+  for (const m of text.matchAll(call)) {
+    // Exactly two of the groups matched: what is replaced, and with what.
+    const [from, to] = m.slice(1).filter((v) => v !== undefined);
+    if (from) found.push([from, to]);
+    if (found.length === 10) break;
+  }
+  return found;
+}
+
+function substitute(text: string, pairs: [string, string][]): string {
+  for (const [from, to] of pairs) {
+    const next = text.split(from).join(to);
+    if (next.length <= MAX_CHARS) text = next;
+  }
+  return text;
+}
+
+const asBytes = (text: string): [string, Uint8Array | null][] => [["Hex", parseHex(text)], ["Base64", base64Decode(text)]];
+
+// ---------- strings that were only broken apart ----------
+
+const quoted = (value: string) => (value.includes("'") ? `"${value}"` : `'${value}'`);
+
+/** [char]72 written for a letter. */
+const chars = (text: string) =>
+  text.replace(/\[char\]\s{0,4}\(?\s{0,4}(0x[0-9a-f]{1,2}|\d{1,3})\s{0,4}\)?/gi, (all, code) => {
+    const n = Number(code);
+    return n >= 32 && n < 127 ? quoted(String.fromCharCode(n)) : all;
+  });
+
+/** "{1}{0}" -f 'b','a' */
+function formatted(text: string): string {
+  const item = `(?:'[^'\\r\\n]{0,200}'|"[^"\\r\\n]{0,200}")`;
+  const call = new RegExp(`(["'])((?:(?!\\1)[^\\r\\n]){3,600})\\1\\s{0,4}-f\\s{0,4}(${item}(?:\\s{0,4},\\s{0,4}${item}){0,80})`, "gi");
+  return text.replace(call, (all, _quote, format: string, list: string) => {
+    if (!/\{\d{1,2}\}/.test(format)) return all;
+    const values = (list.match(new RegExp(item, "g")) ?? []).map((v) => v.slice(1, -1));
+    const value = format.replace(/\{(\d{1,2})\}/g, (hole, i) => values[Number(i)] ?? hole);
+    return value.length <= 20_000 ? quoted(value) : all;
+  });
+}
+
+/** $a = 'ht'; $b = 'tp'; ... $a + $b */
+function variables(text: string): string {
+  const values = new Map<string, string | null>();
+  for (const m of text.matchAll(/\$(\w{1,40})\s{0,4}=\s{0,4}(?:'([^'\r\n]{0,200})'|"([^"$`\r\n]{0,200})")(?=\s{0,8}(?:;|\r|\n|$))/g)) {
+    const name = m[1].toLowerCase();
+    const value = m[2] ?? m[3];
+    // Set twice with different text: which one holds cannot be told without running it.
+    values.set(name, values.has(name) && values.get(name) !== value ? null : value);
+    if (values.size > 200) break;
+  }
+  if (!values.size) return text;
+  const put = (all: string, name: string) => {
+    const value = values.get(name.toLowerCase());
+    return value === null || value === undefined ? all : quoted(value);
+  };
+  return text.replace(/\$(\w{1,40})(?=\s{0,4}\+(?![+=]))/g, put).replace(/(?<=(?<!\+)\+\s{0,4})\$(\w{1,40})\b/g, put);
+}
+
+/** Backticks, carets, [char], -f, variables and 'a'+'b': what only breaks words apart. */
+export function tidy(text: string): string {
+  if (text.length > MAX_CHARS) return text;
+  // A backtick before these letters is an escape such as a new line, not camouflage.
+  let out = text.replace(/(?<=[A-Za-z-])`(?![0abefnrtv])(?=[A-Za-z-])/g, "");
+  if ((out.match(/[A-Za-z]\^(?=[A-Za-z])/g)?.length ?? 0) >= 3) out = out.replace(/(?<=[A-Za-z"\/])\^(?=[A-Za-z"\/])/g, "");
+  const next = variables(formatted(chars(out)));
+  // Quotes are only dropped where two strings are really added together.
+  const added = next.replace(/(["'])[ \t]{0,8}\+[ \t]{0,8}\1/g, "");
+  return added.length <= MAX_CHARS ? added : text;
+}
+
+// ---------- keys the script names itself ----------
+
+type Key = { label: string; bytes: Uint8Array };
+type Context = { number: number | null; keys: Key[] };
+
+/** What one layer says about how a later one is locked: -bxor with a number, or with a repeated text. */
+function learn(text: string, context: Context) {
+  const number = /-bxor\s{0,4}(0x[0-9a-f]{1,2}|\d{1,3})\b/i.exec(text);
+  if (number && Number(number[1]) <= 255) context.number = Number(number[1]);
+  if (!/-bxor/i.test(text)) return;
+  const add = (label: string, bytes: Uint8Array) => {
+    if (context.keys.length < 8 && bytes.length > 1 && !context.keys.some((k) => k.label === label)) context.keys.push({ label, bytes });
+  };
+  const string = `(?:'([^'\\r\\n]{2,128})'|"([^"$\\r\\n]{2,128})")`;
+  // Text turned into bytes is the likeliest key, then whatever a variable or -Key was given.
+  for (const pattern of [`GetBytes\\(\\s{0,4}${string}`, `(?:\\$\\w{0,40}key\\w{0,40}|-key)\\s{0,4}[=\\s]\\s{0,4}${string}`, `\\$\\w{1,40}\\s{0,4}=\\s{0,4}${string}`]) {
+    for (const m of text.matchAll(new RegExp(pattern, "gi"))) {
+      const value = m[1] ?? m[2];
+      add(`"${value.length > 40 ? `${value.slice(0, 40)}…` : value}"`, utf8(value));
+      if (context.keys.length === 8) return;
+    }
+  }
+  const list = /\$\w{0,40}key\w{0,40}\s{0,4}=\s{0,4}(?:\[byte\[\]\]\s{0,4})?[(@]{0,3}\s{0,4}((?:(?:0x[0-9a-f]{1,2}|\d{1,3})\s{0,4},\s{0,4}){1,63}(?:0x[0-9a-f]{1,2}|\d{1,3}))/i.exec(text);
+  if (list) add("byte list", Uint8Array.from(list[1].split(","), (n) => Number(n.trim())));
+}
+
+const unlock = (bytes: Uint8Array, key: Uint8Array) => bytes.map((b, i) => b ^ key[i % key.length]);
+
+/** One encoded piece, with the XOR keys the script names if the plain bytes say nothing. */
+async function peelPiece(piece: string, context: Context, min: number) {
+  for (const [how, bytes] of asBytes(piece)) {
+    if (!bytes) continue;
+    // With keys to try, a few stray characters from the locked bytes must not count as an answer.
+    const least = context.keys.length ? 16 : min;
+    const plain = await unpack(bytes, how);
+    if (plain && (plain.binary || plain.value.length >= least)) return plain;
+    if (context.number !== null) {
+      const key = context.number;
+      const layer = await unpack(bytes.map((b) => b ^ key), `${how} → XOR ${key}`);
+      if (layer && (layer.binary || layer.value.length >= min)) return layer;
+    }
+    for (const key of context.keys) {
+      const layer = await unpack(unlock(bytes, key.bytes), `${how} → XOR with ${key.label}`);
+      // A wrong key gives noise, which does not read as text of any length.
+      if (layer && (layer.binary || layer.value.length >= 16)) return layer;
+    }
+  }
+  return null;
+}
+
+// PowerShell takes any beginning of -EncodedCommand, plus -ec, with - / or a typographic dash.
+const ENCODED = /(?:^|[\s"'])[-/\u2013\u2014\u2015](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?)?)?)?)?)?)?)?)[\s:]{1,8}["']?([A-Za-z0-9+/]{8,}={0,2})/i;
+
+async function nextLayer(text: string, context: Context): Promise<(Layer & { binary?: boolean }) | null> {
+  const clean = tidy(text);
+  const plain = joined(clean);
+  const command = ENCODED.exec(plain);
+  if (command) {
+    const bytes = base64Decode(command[1]);
+    const layer = bytes && (await unpack(bytes, "-EncodedCommand → Base64"));
+    if (layer) return layer;
+  }
+
+  learn(plain, context);
+  const key = context.number;
+  const whole = await peelPiece(plain.trim(), context, 4);
+  if (whole) return whole;
+
+  // An encoded piece inside a script: quoted strings first, then long bare runs.
+  const pairs = substitutions(plain);
+  const pieces = [
+    ...[...plain.matchAll(/'([^'\r\n]*)'|"([^"\r\n]*)"/g)].map((m) => m[1] ?? m[2]),
+    ...plain.split(/[^A-Za-z0-9+/]+/).filter((p) => p.length >= 24),
+  ].filter((p) => p.length >= 16).sort((a, b) => b.length - a.length).slice(0, 12);
+  for (const piece of pieces) {
+    const changed = substitute(piece, pairs);
+    if (changed !== piece) {
+      const used = pairs.filter(([from]) => piece.includes(from)).map(([from, to]) => `'${from}'→'${to}'`).join(", ");
+      const layer = await peelPiece(changed, context, 4);
+      if (layer) return { ...layer, name: `Replace ${used} → ${layer.name}` };
+    }
+    const layer = await peelPiece(piece, context, 8);
+    if (layer) return layer;
+  }
+
+  const codes = /(?:\b\d{1,3}\s{0,4},\s{0,4}){7,}\d{1,3}\b/.exec(plain)?.[0].split(",").map(Number);
+  if (codes?.every((n) => n <= 255)) {
+    const bytes = Uint8Array.from(codes, (n) => (key === null ? n : n ^ key));
+    const layer = await unpack(bytes, key === null ? "Character codes" : `Character codes → XOR ${key}`);
+    if (layer) return layer;
+  }
+
+  if (clean !== text) return { name: "Strings put back together", value: clean };
+
+  if (/%[0-9a-f]{2}/i.test(text)) {
+    const value = text.replace(/(%[0-9a-f]{2})+/gi, (run) => new TextDecoder().decode(parseHex(run.replace(/%/g, " "))!));
+    if (value !== text) return { name: "URL decoded", value };
+  }
+  return null;
+}
+
+/** Undo one encoding after another, as far as it goes. Empty when there is nothing to undo. */
+export async function layers(input: string): Promise<Layer[]> {
+  const found: Layer[] = [];
+  if (input.length > MAX_CHARS) return found;
+  const seen = new Set([input]);
+  let text = input;
+  // A key named in an outer layer stays known for the inner ones.
+  const context: Context = { number: null, keys: [] };
+  while (found.length < MAX_LAYERS) {
+    const layer = await nextLayer(text, context);
+    if (!layer || seen.has(layer.value)) break;
+    found.push({ name: layer.name, value: layer.value });
+    if (layer.binary) break;
+    seen.add(layer.value);
+    text = layer.value;
+  }
+  return found;
+}
+
+// ---------- what to look for elsewhere ----------
+
+export type Indicator = { kind: "URL" | "Domain" | "IPv4" | "0x address" | "MD5" | "SHA-1" | "SHA-256"; value: string };
+
+// Endings that are also file types or object members (.zip, .sh, .py, .id, .name) are left out.
+const TLDS = new Set(("com net org edu gov mil int info biz ru su cn hk tw jp kr in ir tr az ge ua by kz uz de fr uk nl be es it pt pl cz sk " +
+  "ro bg gr hu at ch se no fi dk ee lv lt eu us ca mx br ar cl co au nz za ng ke eg sa ae il pk bd vn th my sg ph " +
+  "io ai me tv cc ws to tk ml ga cf gq pw fm ly gg la st vc sx nu onion xyz top site online shop club live link click " +
+  "space store tech website fun icu buzz cyou sbs cfd quest rest monster app dev cloud digital world today life pro").split(" "));
+
+const HASHES: Record<number, Indicator["kind"]> = { 32: "MD5", 40: "SHA-1", 64: "SHA-256" };
+
+/** URLs, hosts, addresses and hashes anywhere in the texts, each once. */
+export function indicators(texts: string[]): Indicator[] {
+  const found = new Map<string, Indicator>();
+  const add = (kind: Indicator["kind"], value: string) => {
+    const key = `${kind} ${value.toLowerCase()}`;
+    if (found.size < 300 && !found.has(key)) found.set(key, { kind, value });
+  };
+  const host = (name: string) => {
+    const labels = name.split(".");
+    const tld = labels[labels.length - 1];
+    // "System.Net" is a .NET name, not a site.
+    if (labels.length > 1 && labels.every((l) => /^[a-z0-9_-]{1,63}$/i.test(l)) && TLDS.has(tld) && !/^System\./.test(name)) add("Domain", name);
+  };
+  for (const whole of texts) {
+    const text = whole.slice(0, MAX_CHARS);
+    for (const variant of new Set([text, joined(tidy(text))])) {
+      for (const [url] of variant.matchAll(/\b(?:https?|ftps?|wss?|tcp|file):\/\/[^\s"'<>`|^{}]{1,2000}/gi)) {
+        const clean = url.replace(/[.,;:!?)\]\\]+$/, "");
+        add("URL", clean);
+        const at = /:\/\/(?:[^/?#@]*@)?([^/?#:\\]+)/.exec(clean)?.[1];
+        if (at && !/^[\d.]+$/.test(at)) add("Domain", at);
+      }
+      for (const [token] of variant.matchAll(/[A-Za-z0-9_.-]+/g)) {
+        if (token.includes(".") && token.length <= 253) host(token.replace(/^[.-]+|[.-]+$/g, ""));
+      }
+      for (const [ip] of variant.matchAll(/(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\.?\d)/g)) add("IPv4", ip);
+      for (const [address] of variant.matchAll(/\b0x(?:[0-9a-f]{64}|[0-9a-f]{40})\b/gi)) add("0x address", address);
+      for (const [hash] of variant.matchAll(/(?<![0-9a-z])[0-9a-f]{32,64}(?![0-9a-z])/gi)) {
+        if (HASHES[hash.length]) add(HASHES[hash.length], hash);
+      }
+    }
+  }
+  const order = ["URL", "Domain", "IPv4", "0x address", "SHA-256", "SHA-1", "MD5"];
+  return [...found.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
 }

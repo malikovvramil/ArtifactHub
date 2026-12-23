@@ -15,6 +15,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// Everything that can fill a table with events: disk tools, memory plugins and the capture.
+pub fn all_tools() -> Result<Vec<Tool>> {
+    let mut every = load_all()?;
+    every.extend(crate::memory::tools()?);
+    every.extend(crate::pcap::tools()?);
+    Ok(every)
+}
+
 /// Built-in passes report from their own threads, so it has to be shareable.
 pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);
 
@@ -44,7 +52,8 @@ pub fn scan(case: &Case, evidence: &Path, progress: Progress) -> Result<(Source,
 /// Make this evidence the case's own, with its file list.
 fn record_evidence(case: &Case, evidence: &Path, items: &[Item]) -> Result<()> {
     case.set("evidence", &evidence.to_string_lossy())?;
-    case.db.execute("DELETE FROM files", [])?;
+    // Files added from outside the evidence stay listed.
+    case.db.execute("DELETE FROM files WHERE NOT starts_with(path, ?)", [crate::added::ROOT])?;
     let mut appender = case.db.appender("files")?;
     for i in items {
         let name = i.path.rsplit('/').next().unwrap_or("");
@@ -280,13 +289,13 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     ingest::clear_events(case)?;
     record_evidence(case, evidence, &items)?;
     std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
-    // What a memory run made stays: its jobs and tables start with "mem_".
+    // What a memory or capture run made stays: their tables start with "mem_" and "pcap_".
     case.db.execute_batch(
-        "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_');
+        "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_') AND tool <> 'pcap';
          DELETE FROM outputs WHERE job_id NOT IN (SELECT id FROM jobs);
          DELETE FROM extracted;",
     )?;
-    for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_")) {
+    for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_") && !t.starts_with("pcap_") && *t != crate::added::TABLE) {
         case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(table)))?;
     }
     let mut appender = case.db.appender("extracted")?;
@@ -313,10 +322,12 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     ingest::relativise_sources(case)?;
     ingest::attribute_users(case)?;
     ingest::note_log_changes(case)?;
-    let mut every = load_all()?;
-    every.extend(crate::memory::tools()?);
-    ingest::build_events(case, &every)?;
+    ingest::build_events(case, &all_tools()?)?;
     crate::links::build(case)?;
+    if let Err(error) = crate::scripts::build(case) {
+        failed.push(format!("PowerShell scripts: {error:#}"));
+    }
+    crate::chain::build(case)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(failed)
@@ -421,6 +432,10 @@ fn in_process<'a>(case_folder: PathBuf, launch: Launch<'a>, what: String, work: 
 fn run_parser(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
     let what = format!("built-in {} {}", launch.tool.id, launch.target.display());
     in_process(case_folder, launch, what, |launch, out| {
+        // It also has something to say: whether the database's logs could be replayed.
+        if launch.tool.id == "webcache" {
+            return crate::webcache::parse(&launch.target, out);
+        }
         native::parse(&launch.tool.id, &launch.target, out)?;
         Ok(String::new())
     })

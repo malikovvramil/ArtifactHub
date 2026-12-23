@@ -8,7 +8,8 @@ export type MemoryPlugin = { id: string; name: string; group: string; quick: boo
 export type Sample = { path: string; origin: string; sha256: string; size: number };
 export type Zipped = { path: string; files: number; missing: string[] };
 export type DumpKind = "file" | "program" | "memory" | "dlls" | "injected";
-export type Condition = { column: string; op: string; value: string };
+// off: kept in the filter bar but not applied; `clean` leaves it out.
+export type Condition = { column: string; op: string; value: string; off?: boolean };
 export type Group = { any: boolean; items: Rule[] };
 export type Rule = Condition | Group;
 export type Filter = { text: string; rule: Group; sort: string; descending: boolean; from: string; to: string; hide_known?: boolean; known?: string[] };
@@ -16,9 +17,13 @@ export type Filter = { text: string; rule: Group; sort: string; descending: bool
 const TIME = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$/;
 export const validTime = (s: string) => TIME.test(s.trim());
 
-// Half-typed times are left out until they are complete.
-const cleanRule = (r: Rule): Rule => {
-  if ("items" in r) return { ...r, items: r.items.map(cleanRule) };
+// Half-typed times are left out until they are complete. null: switched off, or a group with nothing left.
+const cleanRule = (r: Rule): Rule | null => {
+  if ("items" in r) {
+    const items = r.items.flatMap((item) => cleanRule(item) ?? []);
+    return items.length ? { ...r, items } : null;
+  }
+  if (r.off) return null;
   const timed = r.op === "before" || r.op === "after" || r.op === "between";
   const parts = r.op === "between" ? r.value.split("|") : [r.value];
   const complete = parts.length === (r.op === "between" ? 2 : 1) && parts.every(validTime);
@@ -28,8 +33,13 @@ export const clean = (f: Filter): Filter => ({
   ...f,
   from: validTime(f.from) ? f.from.trim() : "",
   to: validTime(f.to) ? f.to.trim() : "",
-  rule: cleanRule(f.rule) as Group,
+  rule: (cleanRule(f.rule) as Group | null) ?? { any: false, items: [] },
 });
+
+// A conversation of the capture; "http" is its TCP stream with the bodies put together.
+export type Followed = { protocol: "tcp" | "udp" | "http"; number: number };
+// server false: sent by the client, who opened the conversation.
+export type Stream = { protocol: string; number: number; client: string; server: string; chunks: { server: boolean; hex: string }[]; truncated: boolean };
 
 export type Kind = "file" | "user" | "value";
 export type Link = { source: string; group: string; strength: "exact" | "name"; reason: string; rule: Rule; count: number };
@@ -53,6 +63,14 @@ export type Finding = { severity: "high" | "medium" | "low"; reason: string; kin
 export type VtReport = { result: "detected" | "not detected" | "unknown"; detections: number; engines: number; name: string; scanned: number; threat: string; found: string[] };
 export type MbReport = { result: "listed" | "not listed"; family: string; name: string; first_seen: string; tags: string };
 export type Seen = { percent: number; when: number };
+
+// The case-wide indicator list (core/src/ioc.rs). everything: also the common and private ones.
+export type IocFilter = { kind: string; text: string; everything: boolean; known: string[]; sort: string; descending: boolean };
+export type Indicator = {
+  kind: string; value: string; count: number; tables: [string, number][];
+  first_seen: string | null; last_seen: string | null; note: string;
+};
+export type IocPage = { built: boolean; stale: boolean; dropped: number; total: number; hidden: number; rows: Indicator[] };
 
 export const api = {
   vtHasKey: () => invoke<boolean>("vt_has_key"),
@@ -89,9 +107,12 @@ export const api = {
   profile: (kind: Kind, value: string) => invoke<Profile>("profile", { kind, value }),
   programs: () => invoke<Program[]>("programs"),
   defaultCaseFolder: () => invoke<string>("default_case_folder"),
+  caseExists: (folder: string) => invoke<boolean>("case_exists", { folder }),
   // create: make a new case when the folder holds none (Scan and Analyse memory).
   openCase: (folder: string, create = false) => invoke<string>("open_case", { folder, create }),
   scan: (evidence: string) => invoke<Found[]>("scan", { evidence }),
+  // Files and folders outside the evidence, copied into the case under "case:added/".
+  addFiles: (paths: string[]) => invoke<{ files: number; problems: string[] }>("add_files", { paths }),
   // Returns what failed or was skipped; empty when everything ran.
   run: (evidence: string, tools: string[]) => invoke<string[]>("run", { evidence, tools }),
   // Stops the running job; the case keeps what it had.
@@ -102,6 +123,12 @@ export const api = {
   // Returns the plugins that failed.
   memoryRun: (image: string, pagefile: string, plugins: string[], offline: boolean) =>
     invoke<string[]>("memory_run", { image, pagefile, plugins, offline }),
+  // The capture or Zeek logs the open case was given (empty when neither); true for Zeek logs.
+  casePcap: () => invoke<[string, boolean]>("case_pcap"),
+  // Returns what went wrong without stopping the run.
+  pcapRun: (path: string) => invoke<string[]>("pcap_run", { path }),
+  zeekRun: (path: string) => invoke<string[]>("zeek_run", { path }),
+  pcapFollow: (protocol: Followed["protocol"], number: number) => invoke<Stream>("pcap_follow", { protocol, number }),
   // Returns the "case:..." paths of what came out; they are also added to the samples.
   memoryDump: (kind: DumpKind, value: string) =>
     invoke<string[]>("memory_dump", { kind, value, offline: localStorage.getItem("memoryOffline") === "true" }),
@@ -113,13 +140,18 @@ export const api = {
   samplesFolder: () => invoke<void>("samples_folder"),
   page: (name: string, filter: Filter, offset: number, limit: number) =>
     invoke<Page>("page", { name, filter: clean(filter), offset, limit }),
-  facets: (name: string, column: string, filter: Filter) =>
-    invoke<[string, number][]>("facets", { name, column, filter: clean(filter) }),
+  // find: only values containing it, of all of them; rarest: the least frequent first.
+  facets: (name: string, column: string, filter: Filter, find = "", rarest = false) =>
+    invoke<[string, number][]>("facets", { name, column, filter: clean(filter), find, rarest }),
   search: (filter: Filter) => invoke<[string, number][]>("search", { filter: clean(filter) }),
   export: (name: string, filter: Filter) => invoke<[string, number]>("export", { name, filter: clean(filter) }),
   rawRow: (event: number) => invoke<[string, string | null][]>("raw_row", { event }),
+  scriptText: (block: string, process: string, computer: string) => invoke<string>("script_text", { block, process, computer }),
   setTag: (event: number, tag: string, note: string) => invoke<void>("set_tag", { event, tag, note }),
   tables: () => invoke<[string, number][]>("tables"),
+  iocBuild: () => invoke<number>("ioc_build"),
+  iocPage: (filter: IocFilter, offset: number, limit: number) => invoke<IocPage>("ioc_page", { filter, offset, limit }),
+  iocExport: (filter: IocFilter) => invoke<[string, number]>("ioc_export", { filter }),
   report: () => invoke<string>("report"),
   guiTools: () => invoke<string[]>("gui_tools"),
   openTool: (name: string) => invoke<void>("open_tool", { name }),

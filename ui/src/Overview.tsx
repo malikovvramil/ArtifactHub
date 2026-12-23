@@ -1,10 +1,13 @@
+import { DataTable, useLayout, type Column } from "./DataTable";
 import { useEffect, useState } from "react";
 import { api, type Filter, type Page, type Rule } from "./api";
 import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
 import { useTime } from "./time";
+import { setKnown, useKnown, type Known } from "./known";
 import { SideList } from "./SideList";
+import "./overview.css";
 
 /** One ready-made answer: a table, the columns that matter and an optional filter. */
 type Card = {
@@ -15,6 +18,8 @@ type Card = {
   sort?: string;
   /** Event logs name the user in different fields, so look everywhere. */
   userAnywhere?: boolean;
+  /** The card links to the Execution view. */
+  execution?: boolean;
 };
 type Question = { title: string; note: string; cards: Card[] };
 
@@ -62,6 +67,8 @@ const QUESTIONS: Question[] = [
     title: "Programs run",
     note: "These sources prove different things. UserAssist and BAM name the user. Prefetch proves a run. Shimcache and Amcache mostly prove the file was there.",
     cards: [
+      { title: "Typed in the Run box", source: "recmd_registry_runmru", sort: "OpenedOn", execution: true,
+        columns: ["Executable", "OpenedOn", "MruPosition"] },
       { title: "UserAssist", source: "recmd_registry_userassist", sort: "LastExecuted",
         columns: ["ProgramName", "RunCounter", "LastExecuted"], where: [is("LastExecuted", "is not empty")] },
       { title: "Prefetch", source: "pecmd_prefetch", sort: "LastRun", columns: ["ExecutableName", "RunCount", "LastRun"] },
@@ -94,8 +101,10 @@ const QUESTIONS: Question[] = [
   },
   {
     title: "Web",
-    note: "Browser databases. A visit can also come from a redirect. Internet Explorer history (WebCacheV01.dat) is not parsed yet.",
+    note: "Browser databases. A visit can also come from a redirect. WebCache is the history, cache, cookies and downloads of Internet Explorer and of other programs that use Windows' web functions, scripts included.",
     cards: [
+      { title: "WebCache (Internet Explorer, WinINet)", source: "webcache_entries", sort: "AccessedTime",
+        columns: ["AccessedTime", "Kind", "Url", "FileName", "CreatedTime", "ModifiedTime"] },
       { title: "Chrome and Edge history", source: "sqlecmd_chromiumbrowser_historyvisits", sort: "VisitTime (UTC)", columns: ["VisitTime (UTC)", "URLTitle", "URL"] },
       { title: "Firefox history", source: "sqlecmd_firefox_history", sort: "LastVisitDate", columns: ["LastVisitDate", "Title", "URL"] },
       { title: "Searches in Chrome and Edge", source: "sqlecmd_chromiumbrowser_keywordsearches", sort: "LastVisitTime", columns: ["LastVisitTime", "KeywordSearchTerm"] },
@@ -188,6 +197,34 @@ const QUESTIONS: Question[] = [
       { title: "Console screen contents", source: "mem_consoles" },
     ],
   },
+  {
+    title: "Network capture",
+    note: "From the packet capture or Zeek logs. Times are UTC. Names are only the ones the traffic itself gives; nothing is looked up.",
+    cards: [
+      { title: "Capture file", source: "pcap_info", columns: ["Variable", "Value"] },
+      { title: "Warnings from the traffic", source: "pcap_notices", sort: "Time",
+        columns: ["Time", "Notice", "Source", "Destination", "Port", "Detail"] },
+      { title: "Processes on the captured computer", source: "pcap_processes", sort: "Started",
+        columns: ["Started", "PID", "Name", "CommandLine", "DecodedCommand", "ParentPID", "ParentName", "UserName", "Connections"] },
+      { title: "Hosts", source: "pcap_hosts", columns: ["Address", "MAC", "Names", "UserNames", "SeenIn"] },
+      { title: "Addresses, beside memory and the logs", source: "pcap_remote",
+        columns: ["Address", "Kind", "Names", "Ports", "Bytes to it", "Bytes from it", "Regularity", "In memory", "In event logs"] },
+      { title: "Files in the traffic", source: "pcap_files", sort: "Time",
+        columns: ["Time", "Source", "Destination", "DestinationPort", "Via", "Name", "Type", "Size", "SHA256"] },
+      { title: "Passwords sent unencrypted", source: "pcap_credentials", sort: "Time",
+        columns: ["Time", "Protocol", "Client", "Server", "UserName", "Password"] },
+      { title: "Conversations, most sent first", source: "pcap_conversations", sort: "BytesSent",
+        columns: ["Start", "Protocol", "Source", "Destination", "DestinationPort", "Names", "State", "Packets", "BytesSent", "BytesReceived"] },
+      { title: "DNS lookups", source: "pcap_dns", sort: "Time", columns: ["Time", "Client", "Query", "Type", "Reply", "Answers"] },
+      { title: "HTTP requests", source: "pcap_http", sort: "Time",
+        columns: ["Time", "Client", "Method", "URL", "Status", "ContentType", "FileName", "UserAgent"] },
+      { title: "TLS server names", source: "pcap_tls", sort: "Time", columns: ["Time", "Client", "Server", "Port", "ServerName", "JA3"] },
+      { title: "Server certificates", source: "pcap_certificates", sort: "Time",
+        columns: ["Time", "Server", "Port", "Subject", "Issuer", "NotBefore", "NotAfter", "SelfSigned", "AltNames"] },
+      { title: "Unencrypted messages", source: "pcap_content", sort: "Time",
+        columns: ["Time", "Protocol", "Source", "Destination", "DestinationPort", "Bytes", "Text"] },
+    ],
+  },
 ];
 
 const ROWS = 12;
@@ -204,13 +241,30 @@ function filterOf(card: Card, user: string, columns: string[]): Filter | null {
   return { ...EMPTY, rule: { any: false, items }, sort: card.sort ?? "", descending: true };
 }
 
-type Props = { card: Card; user: string; onOpen: (source: string, filter: Filter) => void; onSelect: (row: Entry[]) => void };
+// Only traffic cards leave anything out here; the list is the one the tables use.
+const isTraffic = (card: Card) => card.source.startsWith("pcap_");
+const shown = (card: Card, filter: Filter, known: Known): Filter =>
+  isTraffic(card) ? { ...filter, hide_known: known.on, known: known.rules } : filter;
 
-function CardView({ card, user, onOpen, onSelect }: Props) {
+/** How many rows the card holds, asking the case only when the table list cannot tell. */
+async function countOf(card: Card, user: string, tables: Map<string, number>, known: Known) {
+  if (!user && !card.where && !(isTraffic(card) && known.on)) return tables.get(card.source) ?? 0;
+  const columns = user && !card.userAnywhere ? (await api.page(card.source, EMPTY, 0, 1)).columns : [];
+  const wanted = filterOf(card, user, columns);
+  // No sorting: only the total is wanted.
+  return wanted ? (await api.page(card.source, { ...shown(card, wanted, known), sort: "" }, 0, 1)).total : 0;
+}
+
+type Props = { card: Card; user: string; onOpen: (source: string, filter: Filter) => void; onSelect: (row: Entry[]) => void; onExecution: () => void };
+
+function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
   const [data, setData] = useState<Page | null>();
   const [filter, setFilter] = useState<Filter>();
   const [error, setError] = useState("");
   const time = useTime();
+  const known = useKnown();
+  const layout = useLayout(`overview:${card.title}:${card.source}`);
+  const traffic = isTraffic(card);
 
   useEffect(() => {
     let current = true;
@@ -219,13 +273,13 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
     (async () => {
       const columns = user ? (await api.page(card.source, EMPTY, 0, 1)).columns : [];
       const wanted = filterOf(card, user, columns);
-      const page = wanted && (await api.page(card.source, wanted, 0, 200));
+      const page = wanted && (await api.page(card.source, shown(card, wanted, known), 0, 200));
       if (!current) return;
       setFilter(wanted ?? undefined);
       setData(page);
     })().catch((e) => current && setError(String(e)));
     return () => void (current = false);
-  }, [user]);
+  }, [user, traffic && known]);
 
   if (error) return <p className="error">{card.title}: {error}</p>;
   if (data === undefined) return <p role="status">{card.title}: loading…</p>;
@@ -239,62 +293,111 @@ function CardView({ card, user, onOpen, onSelect }: Props) {
   const unique = [...new Map(data.rows.map((r) => [at.map(([, i]) => r[i]).join("\u0000"), r])).values()];
   const pick = (row: (string | null)[]) => onSelect(data.columns.map((c, i) => [c, row[i]]));
 
+  const columns: Column<(string | null)[]>[] = at.map(([c, i]) => {
+    const zone = time.tag(c, unique.map((r) => r[i]));
+    return {
+      id: c,
+      head: <>{c}{zone && <span className="zone">{zone}</span>}</>,
+      cell: (row) => time.show(row[i], c),
+      td: (row) => ({ title: time.show(row[i], c) }),
+    };
+  });
+
   return (
     <div>
       <div className="row">
         <h3>{card.title}</h3>
         <button onClick={() => onOpen(card.source, filter)}>Open all {data.total.toLocaleString()}</button>
+        {card.execution && <button onClick={onExecution}>Show the execution chain</button>}
         <span className="note" title={card.source}>{label(card.source)}</span>
+        {data.hidden > 0 && <span className="note">{data.hidden.toLocaleString()} everyday rows hidden</span>}
       </div>
-      {unique.length === 0 ? <p className="note">Nothing found.</p> : (
-        <div className="wide"><table>
-          <thead>
-            <tr>
-              {at.map(([c, i]) => {
-                const zone = time.tag(c, unique.map((r) => r[i]));
-                return <th key={c}>{c}{zone && <span className="zone">{zone}</span>}</th>;
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {unique.slice(0, ROWS).map((row, r) => (
-              <tr key={r} tabIndex={0} onClick={() => pick(row)} onKeyDown={(e) => e.key === "Enter" && pick(row)}>
-                {at.map(([c, i]) => <td key={c} title={time.show(row[i], c)}>{time.show(row[i], c)}</td>)}
-              </tr>
-            ))}
-          </tbody>
-        </table></div>
+      {unique.length === 0 ? <p className="note">{data.hidden > 0 ? "Only everyday traffic here." : "Nothing found."}</p> : (
+        <div className="wide">
+          <DataTable layout={layout} columns={columns} rows={unique.slice(0, ROWS)}
+            row={(row) => ({ tabIndex: 0, onClick: () => pick(row), onKeyDown: (e) => e.key === "Enter" && pick(row) })} />
+        </div>
       )}
     </div>
   );
 }
 
-export function Overview({ onOpen, onError }: { onOpen: (source: string, filter: Filter) => void; onError: (s: string) => void }) {
-  const [tables, setTables] = useState<Set<string>>();
+type OverviewProps = { onOpen: (source: string, filter: Filter) => void; onExecution: () => void; onError: (s: string) => void };
+
+export function Overview({ onOpen, onExecution, onError }: OverviewProps) {
+  // Row count of every table; null when the list could not be read.
+  const [tables, setTables] = useState<Map<string, number> | null>();
   const [users, setUsers] = useState<string[]>([]);
   const [user, setUser] = useState("");
-  const [chosen, setChosen] = useState(0);
+  // Unset until the first question with rows is found, or one is clicked.
+  const [chosen, setChosen] = useState<number>();
+  // Rows per question for one user; null where counting failed.
+  const [counted, setCounted] = useState<{ user: string; list: (number | null)[] }>({ user: "", list: [] });
   const [row, setRow] = useState<Entry[]>();
   // Questions already looked at stay loaded, with their scroll position.
-  const [visited, setVisited] = useState(new Set([0]));
+  const [visited, setVisited] = useState(new Set<number>());
+  const known = useKnown();
 
   useEffect(() => {
     api.tables().then((list) => {
-      setTables(new Set([...list.map(([t]) => t), "files"]));
+      setTables(new Map([...list, ["files", 0]]));
       if (list.some(([t]) => t === "recmd_registry_profilelist")) {
         api.facets("recmd_registry_profilelist", "User", EMPTY).then(
           (values) => setUsers(values.map(([v]) => v).filter(Boolean).sort()),
           () => setUsers([]),
         );
       }
-    }, (e) => onError(String(e)));
+    }, (e) => {
+      setTables(null);
+      onError(String(e));
+    });
   }, []);
+
+  // One request at a time, so the cards on screen are not kept waiting.
+  useEffect(() => {
+    if (!tables) return;
+    let current = true;
+    (async () => {
+      for (const [i, question] of QUESTIONS.entries()) {
+        let total: number | null = 0;
+        try {
+          for (const card of question.cards.filter((c) => tables.has(c.source))) {
+            total += await countOf(card, user, tables, known);
+            if (!current) return;
+          }
+        } catch {
+          total = null; // The card itself shows the error.
+        }
+        if (!current) return;
+        setCounted((before) => {
+          const list = before.user === user ? [...before.list] : [];
+          list[i] = total;
+          return { user, list };
+        });
+        // A choice already made, by the reader or here, is never moved.
+        if (total !== 0) setChosen((c) => c ?? i);
+      }
+      setChosen((c) => c ?? 0);
+    })();
+    return () => void (current = false);
+  }, [tables, user, known]);
 
   const go = (i: number) => {
     setChosen(i);
     setRow(undefined);
-    setVisited(new Set([...visited, i]));
+    setVisited(new Set([...visited, ...(chosen === undefined ? [] : [chosen]), i]));
   };
+
+  const counts = counted.user === user ? counted.list : [];
+  // Regrouped only once everything is counted, so the list does not shift under the pointer.
+  const done = QUESTIONS.every((_, i) => counts[i] !== undefined);
+  const empty = done ? QUESTIONS.flatMap((_, i) => (counts[i] === 0 ? [i] : [])) : [];
+  const item = (i: number) => (
+    <button key={QUESTIONS[i].title} className={i === chosen ? "selected" : undefined} onClick={() => go(i)}>
+      <span>{QUESTIONS[i].title}</span>
+      {!!counts[i] && <span className="count">{counts[i]!.toLocaleString()}</span>}
+    </button>
+  );
 
   return (
     <section className="split">
@@ -306,19 +409,30 @@ export function Overview({ onOpen, onError }: { onOpen: (source: string, filter:
             {users.map((u) => <option key={u}>{u}</option>)}
           </select>
         </label>
-        {QUESTIONS.map((q, i) => (
-          <button key={q.title} className={i === chosen ? "selected" : undefined} onClick={() => go(i)}>{q.title}</button>
-        ))}
+        {QUESTIONS.map((_, i) => !empty.includes(i) && item(i))}
+        {empty.length > 0 && (
+          <details className="empty" open={(chosen !== undefined && empty.includes(chosen)) || undefined}>
+            <summary>Empty ({empty.length})</summary>
+            {empty.map(item)}
+          </details>
+        )}
       </SideList>
       <div className="stack">
+        {tables !== null && (!tables || chosen === undefined) && <p role="status" className="note">Loading…</p>}
         {tables && QUESTIONS.map((question, i) => {
-          if (!visited.has(i)) return null;
+          if (i !== chosen && !visited.has(i)) return null;
           const cards = question.cards.filter((c) => tables.has(c.source));
           const missing = question.cards.filter((c) => !tables.has(c.source));
           return (
             <div key={question.title} className={i === chosen ? "pane answers page" : "pane answers page off"}>
               <p className="note">{question.note}</p>
-              {cards.map((c) => <CardView key={c.title} card={c} user={user} onOpen={onOpen} onSelect={setRow} />)}
+              {cards.some((c) => c.source.startsWith("pcap_")) && (
+                <label className="check" title="Leaves out device discovery, vendors' update and certificate traffic, and the domains and addresses you listed. Rows that memory, the logs, a file or a password point to stay. Nothing is deleted.">
+                  <input type="checkbox" checked={known.on} onChange={(e) => setKnown({ ...known, on: e.target.checked })} />
+                  Hide noise
+                </label>
+              )}
+              {cards.map((c) => <CardView key={c.title} card={c} user={user} onOpen={onOpen} onSelect={setRow} onExecution={onExecution} />)}
               {missing.length > 0 && (
                 <p className="note">Not in this evidence, or not parsed: {missing.map((c) => c.title).join(", ")}.</p>
               )}

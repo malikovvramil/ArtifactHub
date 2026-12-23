@@ -1,5 +1,6 @@
-//! What memory says, set beside what the disk says. Two tables are made from the others:
-//! mem_links, one row per process, and mem_remote, one row per outside address.
+//! What memory and a capture say, set beside what the disk says. Three tables are made from the
+//! others: mem_links, one row per process; mem_remote, one row per address memory talks to; and
+//! pcap_remote, one row per address of the capture.
 use crate::case::Case;
 use crate::ingest::{columns, quote, tool_tables};
 use crate::signature;
@@ -96,7 +97,7 @@ fn odd_folder(key: &str) -> bool {
     ["\\users\\", "\\windows\\temp\\", "\\programdata\\", "\\$recycle.bin\\", "\\perflogs\\", "\\temp\\"].iter().any(|f| key.contains(f))
 }
 
-fn public(address: &str) -> bool {
+pub(crate) fn public(address: &str) -> bool {
     match address.parse::<IpAddr>() {
         Ok(IpAddr::V4(a)) => !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_broadcast() || a.is_multicast()),
         Ok(IpAddr::V6(a)) => {
@@ -417,17 +418,99 @@ fn process_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
 
 const REMOTE_COLUMNS: [&str; 7] = ["Address", "Kind", "Processes", "Ports", "In event logs", "First in logs", "Last in logs"];
 
-fn remote_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
-    let sockets = read(case, "mem_netscan", &["LocalAddr", "ForeignAddr", "ForeignPort", "PID", "Owner", "State"], "", &[])?;
-    let own: HashSet<&str> = sockets.iter().map(|r| r[0].as_str()).collect();
-    let mut seen: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
-    for r in &sockets {
-        let address = r[1].as_str();
-        let Ok(ip) = address.parse::<IpAddr>() else { continue };
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(address) {
+/// An address as every source can be compared: parsed, and IPv4 written as IPv4.
+fn address(text: &str) -> Option<IpAddr> {
+    text.trim().parse::<IpAddr>().ok().map(|a| a.to_canonical())
+}
+
+fn kind(ip: IpAddr) -> String {
+    if public(&ip.to_string()) { "outside".into() } else { "local network".into() }
+}
+
+#[derive(Default)]
+struct Mentions {
+    count: i64,
+    kinds: BTreeMap<String, i64>,
+    first: String,
+    last: String,
+}
+
+impl Mentions {
+    /// "3: Security 4624 x2, System 7045 x1"; past five kinds, the most frequent ones.
+    fn summary(&self) -> String {
+        if self.count == 0 {
+            return String::new();
+        }
+        let mut kinds: Vec<(&String, &i64)> = self.kinds.iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let listed: BTreeSet<String> = kinds.iter().take(5).map(|(kind, n)| format!("{kind} x{n}")).collect();
+        let more = if kinds.len() > 5 { format!(" and {} more", kinds.len() - 5) } else { String::new() };
+        format!("{}: {}{more}", self.count, join(&listed, 5))
+    }
+}
+
+/// Which of `wanted` the event logs name: in how many records, of which kinds, first and last.
+fn log_mentions(case: &Case, wanted: &HashSet<IpAddr>) -> Result<HashMap<IpAddr, Mentions>> {
+    const TEXT: [&str; 8] = ["RemoteHost", "PayloadData1", "PayloadData2", "PayloadData3", "PayloadData4", "PayloadData5", "PayloadData6", "ExecutableInfo"];
+    let mut found: HashMap<IpAddr, Mentions> = HashMap::new();
+    if wanted.is_empty() || !has(case, "evtxecmd_evtx", &["TimeCreated", "EventId", "Channel"])? || !has(case, "evtxecmd_evtx", &TEXT)? {
+        return Ok(found);
+    }
+    // One pass takes every run of characters shaped like an address; whole runs, so that a longer
+    // address does not count as the shorter one inside it.
+    let sql = format!(
+        r"SELECT token, kind, count(*), coalesce(CAST(min(t) AS VARCHAR), ''), coalesce(CAST(max(t) AS VARCHAR), '')
+          FROM (SELECT kind, t, unnest(list_distinct(list_concat(
+                  regexp_extract_all(text, '[0-9]+(\.[0-9]+){{3,}}'),
+                  regexp_extract_all(text, '[0-9A-Fa-f]*(:[0-9A-Fa-f]*){{2,}}')))) AS token
+                FROM (SELECT concat(Channel, ' ', EventId) AS kind, TimeCreated AS t,
+                        regexp_replace(concat_ws(' ', {}), '::[fF]{{4}}:', ' ', 'g') AS text
+                      FROM evtxecmd_evtx))
+          GROUP BY 1, 2",
+        TEXT.join(", ")
+    );
+    let mut statement = case.db.prepare(&sql)?;
+    let mut rows = statement.query([])?;
+    while let Some(r) = rows.next()? {
+        let token: String = r.get(0)?;
+        // "Address:fe80::1" leaves one colon in front.
+        let cut = token.strip_prefix(':').filter(|t| !t.starts_with(':')).unwrap_or(&token);
+        let Some(ip) = address(cut).filter(|ip| wanted.contains(ip)) else { continue };
+        let (kind, n, from, to): (String, i64, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let entry = found.entry(ip).or_default();
+        entry.count += n;
+        *entry.kinds.entry(kind).or_default() += n;
+        if entry.first.is_empty() || (!from.is_empty() && from < entry.first) {
+            entry.first = from;
+        }
+        if to > entry.last {
+            entry.last = to;
+        }
+    }
+    Ok(found)
+}
+
+/// Addresses that are no one particular other computer.
+fn nobody(ip: IpAddr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(a) if a.is_broadcast())
+}
+
+/// The sockets of memory: the computer's own addresses, and for each other one who talked to it.
+struct Sockets {
+    own: HashSet<IpAddr>,
+    remote: BTreeMap<IpAddr, (BTreeSet<String>, BTreeSet<String>)>,
+}
+
+fn sockets(case: &Case) -> Result<Sockets> {
+    let rows = read(case, "mem_netscan", &["LocalAddr", "ForeignAddr", "ForeignPort", "PID", "Owner", "State"], "", &[])?;
+    let own: HashSet<IpAddr> = rows.iter().filter_map(|r| address(&r[0])).filter(|a| !a.is_unspecified()).collect();
+    let mut remote: BTreeMap<IpAddr, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for r in &rows {
+        let Some(ip) = address(&r[1]) else { continue };
+        if nobody(ip) || own.contains(&ip) {
             continue;
         }
-        let entry = seen.entry(address).or_default();
+        let entry = remote.entry(ip).or_default();
         match (r[4].as_str(), r[3].as_str()) {
             ("", "") => {}
             ("", pid) => drop(entry.0.insert(format!("PID {pid}"))),
@@ -435,45 +518,25 @@ fn remote_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
         }
         entry.1.insert(r[2].clone());
     }
-    const TEXT: [&str; 8] = ["RemoteHost", "PayloadData1", "PayloadData2", "PayloadData3", "PayloadData4", "PayloadData5", "PayloadData6", "ExecutableInfo"];
-    let logs = has(case, "evtxecmd_evtx", &["TimeCreated", "EventId", "Channel"])? && has(case, "evtxecmd_evtx", &TEXT)?;
+    Ok(Sockets { own, remote })
+}
+
+fn remote_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
+    let seen = sockets(case)?.remote;
+    let logs = log_mentions(case, &seen.keys().copied().collect())?;
     let mut rows = Vec::new();
-    for (address, (processes, ports)) in seen {
-        let (mut count, mut first, mut last, mut kinds) = (0i64, String::new(), String::new(), BTreeSet::new());
-        if logs {
-            // The address alone, not as the start of a longer one.
-            let exact = format!("(^|[^0-9A-Fa-f.:]){}($|[^0-9A-Fa-f.])", regex::escape(address));
-            let tests: Vec<String> = TEXT.iter().map(|c| format!("(contains({c}, ?) AND regexp_matches({c}, ?))")).collect();
-            let values: Vec<String> = TEXT.iter().flat_map(|_| [address.to_string(), exact.clone()]).collect();
-            let mut statement = case.db.prepare(&format!(
-                "SELECT concat(Channel, ' ', EventId), count(*), CAST(min(TimeCreated) AS VARCHAR), CAST(max(TimeCreated) AS VARCHAR)
-                 FROM evtxecmd_evtx WHERE {} GROUP BY 1 ORDER BY 2 DESC",
-                tests.join(" OR ")
-            ))?;
-            let mut found = statement.query(params_from_iter(&values))?;
-            while let Some(r) = found.next()? {
-                let (kind, n): (String, i64) = (r.get(0)?, r.get(1)?);
-                let (from, to): (String, String) = (r.get(2)?, r.get(3)?);
-                count += n;
-                if first.is_empty() || from < first {
-                    first = from;
-                }
-                last = last.max(to);
-                kinds.insert(format!("{kind} x{n}"));
-            }
-        }
-        let outside = public(address);
-        let in_logs = if count == 0 { String::new() } else { format!("{count}: {}", join(&kinds, 5)) };
+    for (ip, (processes, ports)) in seen {
+        let mentions = logs.get(&ip);
         rows.push((
-            i64::from(outside) * 2 + i64::from(count > 0),
+            i64::from(public(&ip.to_string())) * 2 + i64::from(mentions.is_some()),
             vec![
-                address.to_string(),
-                if outside { "outside".into() } else { "local network".into() },
+                ip.to_string(),
+                kind(ip),
                 join(&processes, 6),
                 join(&ports, 8),
-                in_logs,
-                first,
-                last,
+                mentions.map(Mentions::summary).unwrap_or_default(),
+                mentions.map(|m| m.first.clone()).unwrap_or_default(),
+                mentions.map(|m| m.last.clone()).unwrap_or_default(),
             ],
         ));
     }
@@ -481,9 +544,135 @@ fn remote_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
     Ok(rows)
 }
 
-/// Make both tables again from what the case holds now.
+const CAPTURE_COLUMNS: [&str; 16] = [
+    "Address", "Kind", "Names", "Ports", "Conversations", "Packets", "Bytes to it", "Bytes from it", "First seen", "Last seen",
+    "In memory", "In event logs", "First in logs", "Last in logs", "Regularity", "Processes in capture",
+];
+
+#[derive(Default)]
+struct Peer {
+    names: BTreeSet<String>,
+    ports: BTreeSet<String>,
+    conversations: i64,
+    packets: i64,
+    to: i64,
+    from: i64,
+    first: String,
+    last: String,
+    /// When each conversation to it began, in seconds.
+    opened: Vec<f64>,
+    /// The processes the capture says talked with it, as "name (PID)".
+    ran: BTreeSet<String>,
+}
+
+/// "every 60 s (12 times)" when most of the gaps between conversations are alike, which is how
+/// a program calling home on a timer looks. Ordinary software does it too.
+fn regularity(starts: &mut [f64]) -> Option<String> {
+    starts.sort_by(f64::total_cmp);
+    // Conversations opened together are one call.
+    let mut calls: Vec<f64> = Vec::new();
+    for &at in starts.iter() {
+        if calls.last().is_none_or(|&last| at - last >= 2.0) {
+            calls.push(at);
+        }
+    }
+    if calls.len() < 6 {
+        return None;
+    }
+    let mut gaps: Vec<f64> = calls.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let usual = gaps[gaps.len() / 2];
+    let alike = gaps.iter().filter(|&&g| (g - usual).abs() <= usual * 0.2).count();
+    (alike * 4 >= gaps.len() * 3).then(|| format!("every {usual:.0} s ({} times)", calls.len()))
+}
+
+/// "2023-11-14 22:13:20.5" as seconds, for measuring gaps.
+fn seconds(time: &str) -> Option<f64> {
+    let at = crate::evidence::parse_time(Some(&time.to_string()))?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+}
+
+/// Every address of the capture but the computer memory was taken from, beside memory and the logs.
+fn capture_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
+    let wanted = [
+        "Source", "Destination", "DestinationPort", "Protocol", "Packets", "BytesSent", "BytesReceived", "Start", "End", "Names", "PID", "Process",
+    ];
+    let conversations = read(case, "pcap_conversations", &wanted, "", &[])?;
+    if conversations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let memory = sockets(case)?;
+    let mut peers: BTreeMap<IpAddr, Peer> = BTreeMap::new();
+    for r in &conversations {
+        let number = |i: usize| r[i].parse::<i64>().unwrap_or(0);
+        let port = if r[2].is_empty() { r[3].to_lowercase() } else { format!("{}/{}", r[3].to_lowercase(), r[2]) };
+        // Both ends: the address, what was sent to it, and what it sent.
+        for (end, to, from) in [(0, number(6), number(5)), (1, number(5), number(6))] {
+            let Some(ip) = address(&r[end]).filter(|a| !nobody(*a) && !memory.own.contains(a)) else { continue };
+            let peer = peers.entry(ip).or_default();
+            peer.ports.insert(port.clone());
+            peer.conversations += 1;
+            peer.packets += number(4);
+            peer.to += to;
+            peer.from += from;
+            if peer.first.is_empty() || r[7] < peer.first {
+                peer.first = r[7].clone();
+            }
+            if r[8] > peer.last {
+                peer.last = r[8].clone();
+            }
+            if end == 1 {
+                peer.opened.extend(seconds(&r[7]));
+                // A conversation is one process's as a rule; where several had it, all are said.
+                if !r[10].is_empty() {
+                    let name = if r[11].is_empty() { "PID" } else { &r[11] };
+                    peer.ran.insert(format!("{name} ({})", r[10]));
+                }
+                peer.names.extend(r[9].split(", ").filter(|n| !n.is_empty() && !n.starts_with('(')).map(String::from));
+            }
+        }
+    }
+    let logs = log_mentions(case, &peers.keys().copied().collect())?;
+    let mut rows = Vec::new();
+    for (ip, mut peer) in peers {
+        let regular = regularity(&mut peer.opened);
+        let mentions = logs.get(&ip);
+        let processes = memory.remote.get(&ip).map(|(p, _)| {
+            if p.is_empty() { "a socket with no process".to_string() } else { join(p, 6) }
+        });
+        // What memory or the logs also name comes first, then what is outside.
+        let score = i64::from(processes.is_some()) * 4 + i64::from(mentions.is_some()) * 2 + i64::from(public(&ip.to_string()))
+            + i64::from(regular.is_some() && public(&ip.to_string()));
+        rows.push((
+            score,
+            vec![
+                ip.to_string(),
+                kind(ip),
+                join(&peer.names, 6),
+                join(&peer.ports, 8),
+                peer.conversations.to_string(),
+                peer.packets.to_string(),
+                peer.to.to_string(),
+                peer.from.to_string(),
+                peer.first,
+                peer.last,
+                processes.unwrap_or_default(),
+                mentions.map(Mentions::summary).unwrap_or_default(),
+                mentions.map(|m| m.first.clone()).unwrap_or_default(),
+                mentions.map(|m| m.last.clone()).unwrap_or_default(),
+                regular.unwrap_or_default(),
+                join(&peer.ran, 6),
+            ],
+        ));
+    }
+    let bytes = |row: &Row| row[6].parse::<i64>().unwrap_or(0) + row[7].parse::<i64>().unwrap_or(0);
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| bytes(&b.1).cmp(&bytes(&a.1))));
+    Ok(rows)
+}
+
+/// Make the tables again from what the case holds now.
 pub fn build(case: &Case) -> Result<()> {
-    case.db.execute_batch("DROP TABLE IF EXISTS mem_links; DROP TABLE IF EXISTS mem_remote;")?;
+    case.db.execute_batch("DROP TABLE IF EXISTS mem_links; DROP TABLE IF EXISTS mem_remote; DROP TABLE IF EXISTS pcap_remote;")?;
     let processes = process_rows(case)?;
     if !processes.is_empty() {
         write(case, "mem_links", &LINK_COLUMNS, &processes)?;
@@ -491,6 +680,10 @@ pub fn build(case: &Case) -> Result<()> {
     let remote = remote_rows(case)?;
     if !remote.is_empty() {
         write(case, "mem_remote", &REMOTE_COLUMNS, &remote)?;
+    }
+    let captured = capture_rows(case)?;
+    if !captured.is_empty() {
+        write(case, "pcap_remote", &CAPTURE_COLUMNS, &captured)?;
     }
     Ok(())
 }
@@ -509,6 +702,54 @@ mod tests {
         assert!(program_path("䛶\u{fffd}쎋").is_none());
         assert!(program_path("-").is_none());
         assert!(public("8.8.8.8") && !public("10.42.85.10") && !public("fe80::1") && !public("::1"));
+    }
+
+    #[test]
+    fn a_capture_address_is_set_beside_memory_and_the_logs() {
+        let dir = std::env::temp_dir().join(format!("ah-links-capture-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        case.db.execute_batch(
+            r#"CREATE TABLE pcap_conversations("Source" VARCHAR, "Destination" VARCHAR, DestinationPort VARCHAR, Protocol VARCHAR,
+                 Packets VARCHAR, BytesSent VARCHAR, BytesReceived VARCHAR, "Start" VARCHAR, "End" VARCHAR, Names VARCHAR, PID VARCHAR,
+                 Process VARCHAR);
+               INSERT INTO pcap_conversations VALUES
+                 ('10.0.0.5', '203.0.113.7', '80', 'TCP', '8', '100', '900', '2023-11-14 22:13:20', '2023-11-14 22:13:21', 'a.example, b.example', '900', 'thing.exe'),
+                 ('10.0.0.5', '203.0.113.7', '443', 'TCP', '4', '10', '20', '2023-11-14 22:13:19', '2023-11-14 22:13:25', NULL, '', ''),
+                 ('10.0.0.5', '198.51.100.9', '53', 'UDP', '2', '50', '60', '2023-11-14 22:13:22', '2023-11-14 22:13:22', NULL, '', ''),
+                 ('10.0.0.5', '239.255.255.250', '1900', 'UDP', '1', '90', '0', '2023-11-14 22:13:22', '2023-11-14 22:13:22', NULL, '', '');
+               CREATE TABLE mem_netscan(LocalAddr VARCHAR, ForeignAddr VARCHAR, ForeignPort VARCHAR, PID VARCHAR, Owner VARCHAR, State VARCHAR);
+               INSERT INTO mem_netscan VALUES ('10.0.0.5', '203.0.113.7', '80', '900', 'thing.exe', 'CLOSED');
+               CREATE TABLE evtxecmd_evtx(TimeCreated VARCHAR, EventId VARCHAR, Channel VARCHAR, RemoteHost VARCHAR, PayloadData1 VARCHAR,
+                 PayloadData2 VARCHAR, PayloadData3 VARCHAR, PayloadData4 VARCHAR, PayloadData5 VARCHAR, PayloadData6 VARCHAR, ExecutableInfo VARCHAR);
+               INSERT INTO evtxecmd_evtx VALUES
+                 ('2023-11-14 22:00:00', '4624', 'Security', '- (::ffff:203.0.113.7)', NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                 ('2023-11-14 23:00:00', '4624', 'Security', NULL, 'Address: 203.0.113.7:49700', 'again 203.0.113.7', NULL, NULL, NULL, NULL, NULL),
+                 ('2023-11-14 21:00:00', '3', 'Sysmon', NULL, 'not 203.0.113.70 nor 1203.0.113.7', NULL, NULL, NULL, NULL, NULL, NULL);"#,
+        ).unwrap();
+        build(&case).unwrap();
+        let row = |address: &str| -> Vec<String> {
+            read(&case, "pcap_remote", &CAPTURE_COLUMNS, "WHERE Address = ?", &[address.to_string()]).unwrap().remove(0)
+        };
+        assert_eq!(row("203.0.113.7"), [
+            "203.0.113.7", "outside", "a.example, b.example", "tcp/443, tcp/80", "2", "12", "110", "920",
+            "2023-11-14 22:13:19", "2023-11-14 22:13:25", "thing.exe (900)", "2: Security 4624 x2", "2023-11-14 22:00:00", "2023-11-14 23:00:00", "", "thing.exe (900)",
+        ]);
+        assert_eq!(row("198.51.100.9")[10..12], ["", ""]);
+        // The computer memory was taken from and group addresses are no remote address.
+        let listed: i64 = case.db.query_row("SELECT count(*) FROM pcap_remote", [], |r| r.get(0)).unwrap();
+        assert_eq!(listed, 2);
+        let memory: String = case.db.query_row("SELECT \"In event logs\" FROM mem_remote", [], |r| r.get(0)).unwrap();
+        assert_eq!(memory, "2: Security 4624 x2");
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calls_on_a_timer_are_noticed() {
+        let mut timer: Vec<f64> = (0..8).map(|i| f64::from(i) * 60.0 + f64::from(i % 3)).collect();
+        assert_eq!(regularity(&mut timer).unwrap(), "every 61 s (8 times)");
+        assert!(regularity(&mut [0.0, 5.0, 90.0, 95.0, 400.0, 1000.0, 1001.0]).is_none());
+        assert!(regularity(&mut [0.0, 60.0, 120.0]).is_none());
     }
 
     #[test]

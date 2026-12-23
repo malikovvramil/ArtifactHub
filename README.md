@@ -68,6 +68,72 @@ Volatility has its own [license](https://github.com/volatilityfoundation/volatil
 (VSL 1.0): software that runs it and reads its results must have its source
 published when it is given to others.
 
+## Packet captures
+
+A `.pcap` or `.pcapng` file can be analysed on its own or added to a case that has
+a disk or memory. It is read by `tshark` from an installed
+[Wireshark](https://www.wireshark.org/) (`Program Files\Wireshark`), which is run
+only when it carries the Wireshark Foundation's signature.
+
+On the Case screen choose the file and press **Analyse capture**, or use
+`.\target\release\ah.exe pcap <capture> <case folder>`. Keep the case folder
+outside the folder the capture is in.
+
+Results are the "Capture:" tables, the "Network capture" page of the Overview and
+events in the Timeline and Search:
+
+- conversations, DNS lookups, HTTP requests and TLS server names; a TCP
+  conversation says how it went (no answer, refused, reset, closed);
+- **server certificates** that went unencrypted (up to TLS 1.2): who it is for,
+  who issued it, when it is valid and whether it is self-signed;
+- **warnings**: port scans and address sweeps, names that look like DNS
+  tunneling, self-signed and expired certificates. They are pointers, not proof;
+- **unencrypted messages**, so that Search finds words that went over the wire;
+- **files in the traffic**, with their type, size, SHA-256 and, for documents, text;
+- **hosts** (address, MAC, names, user names) and **passwords sent unencrypted**;
+- **processes**, when the `.pcapng` records them (Windows captures by Dumpcap 5 do):
+  PID, command line, parent, user, start time, and which process each conversation
+  and request belongs to;
+- **addresses beside memory and the logs**: each address next to the processes
+  memory shows talking to it and the event log records that name it, and whether
+  it was contacted at regular intervals (beaconing). It is made again after a disk
+  or memory run.
+
+Right-click a row and choose **Follow TCP / UDP / HTTP stream** to read one
+conversation, both sides in colour, as text or hex, with a find box. "Copy
+Wireshark filter" gives the filter that shows the same conversation in Wireshark.
+**Decode** beside a message opens its bytes on the Decode page, where XOR takes a
+one-byte, hex or text key.
+
+**Hide noise** leaves out device discovery and vendors' update, telemetry and
+certificate traffic. Right-click a name or address to hide your own as well. Rows
+that memory, the logs, a transferred file or a password point to stay, the number
+hidden is shown, and nothing is deleted. A name in traffic can be forged, so turn
+it off before concluding something is not there.
+
+Nothing is looked up on the network, and transferred files are never written to
+disk, as they can be live malware. Encrypted traffic is not decrypted. Files sent
+over SMB are not put together again.
+
+## Zeek (Bro) logs
+
+Logs that Zeek has already written can be used in place of a capture. Zeek is not
+needed and nothing is run. On the Case screen press **Zeek logs…**, choose their
+folder and press **Import Zeek logs**, or use
+`.\target\release\ah.exe zeek <logs folder or file> <case folder>`. Giving one
+`.log` or `.log.gz` file reads the whole folder it is in; subfolders are not read.
+
+Read: `conn`, `dns`, `http`, `ssl`, `x509`, `files`, `notice` and `weird` logs, as
+TSV or JSON lines, plain or gzip, rotated names included. They fill the same
+"Capture:" tables, Overview page, Timeline and Search as a capture, and replace an
+earlier capture of the case. Lines that can not be read are skipped and counted.
+The warnings are those of Zeek's own `notice` and `weird` logs.
+
+What Zeek does not record stays empty: no streams to follow, Wireshark filters,
+processes, message contents, hosts or passwords. Files are listed from
+`files.log` with the hashes Zeek made (SHA-256 only if it was set up to; MD5 and
+SHA-1 are in the Text column); what Zeek extracted is never opened.
+
 ## Signatures and hashes
 
 "Signatures and known hashes" checks each program's Windows signature on this

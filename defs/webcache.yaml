@@ -1,0 +1,14 @@
+id: webcache
+name: WebCache
+exe: ""
+wave: 3
+mode: native
+select: ['(^|/)WebCacheV01\.dat$']
+also: ['(^|/WebCache/)V01[^/]*\.(log|chk|jrs)$', '(^|/)WebCacheV01\.jfm$']
+args: []
+outputs:
+  - match: 'webcache_entries\.csv$'
+    table: webcache_entries
+    events:
+      - {time: AccessedTime, type: "{Kind} accessed", path: Url, description: "{Url} {FileName}"}
+      - {time: CreatedTime, type: "{Kind} created", path: Url, description: "{Url} {FileName}"}

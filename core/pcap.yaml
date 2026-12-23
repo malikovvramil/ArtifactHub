@@ -1,0 +1,106 @@
+# What a packet capture puts in the case. tshark reads it once (see pcap.rs); each table is
+# written as <id>.csv and its events go into the timeline like any other tool's.
+- id: pcap_info
+  name: "Network capture"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs: [{match: '^pcap_info\.csv$', table: pcap_info}]
+- id: pcap_conversations
+  name: "Network: conversations"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_conversations\.csv$'
+      table: pcap_conversations
+      events:
+        - {time: Start, type: "{Protocol} conversation", description: "{Source} -> {Destination} port {DestinationPort} {Names} ({Packets} packets, {BytesSent} bytes sent, {BytesReceived} received)"}
+- id: pcap_dns
+  name: "Network: DNS"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_dns\.csv$'
+      table: pcap_dns
+      events:
+        - {time: Time, type: "DNS query", description: "{Client} asked {Server} for {Query} ({Type}): {Reply} {Answers}"}
+- id: pcap_http
+  name: "Network: HTTP"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_http\.csv$'
+      table: pcap_http
+      events:
+        - {time: Time, type: "HTTP request", path: URL, description: "{Method} {URL} {Status} {ContentType} from {Client} to {Server}"}
+- id: pcap_tls
+  name: "Network: TLS"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_tls\.csv$'
+      table: pcap_tls
+      events:
+        - {time: Time, type: "TLS connection", description: "{Client} -> {Server} port {Port} {ServerName}"}
+- id: pcap_content
+  name: "Network: contents"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs: [{match: '^pcap_content\.csv$', table: pcap_content}]
+- id: pcap_files
+  name: "Network: files"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_files\.csv$'
+      table: pcap_files
+      events:
+        - {time: Time, type: "File in traffic", description: "{Name} {Type}, {Size} bytes, {Source} -> {Destination} port {DestinationPort}, SHA-256 {SHA256}"}
+- id: pcap_processes
+  name: "Network: processes"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_processes\.csv$'
+      table: pcap_processes
+      events:
+        - {time: Started, type: "Process in capture", path: Path, description: "{Name} (PID {PID}), parent {ParentName} {ParentPID}, {UserName}: {CommandLine}"}
+- id: pcap_hosts
+  name: "Network: hosts"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs: [{match: '^pcap_hosts\.csv$', table: pcap_hosts}]
+- id: pcap_credentials
+  name: "Network: credentials"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_credentials\.csv$'
+      table: pcap_credentials
+      events:
+        - {time: Time, type: "Credentials sent unencrypted", description: "{Protocol} {UserName} from {Client} to {Server}"}
+- id: pcap_certificates
+  name: "Network: certificates"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs: [{match: '^pcap_certificates\.csv$', table: pcap_certificates}]
+- id: pcap_notices
+  name: "Network: warnings"
+  exe: tshark.exe
+  select: []
+  args: []
+  outputs:
+    - match: '^pcap_notices\.csv$'
+      table: pcap_notices
+      events:
+        - {time: Time, type: "Network warning", description: "{Notice}: {Source} -> {Destination} {Port} {Detail}"}

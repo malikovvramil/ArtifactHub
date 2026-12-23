@@ -155,7 +155,9 @@ impl Finder {
 
 fn group_of(table: &str) -> &'static str {
     let starts = |p: &str| table.starts_with(p);
-    if table == "events" {
+    if table == "execution_chain" {
+        "Execution"
+    } else if table == "events" {
         "Timeline"
     } else if table == "files" || starts("mftecmd") || starts("rbcmd") {
         "File system"
@@ -168,9 +170,9 @@ fn group_of(table: &str) -> &'static str {
         || table.ends_with("opensavepidlmru") || table.ends_with("lastvisitedpidlmru")
     {
         "Shortcuts and lists"
-    } else if starts("sqlecmd") {
+    } else if starts("sqlecmd") || starts("webcache") {
         "Web"
-    } else if starts("srum") {
+    } else if starts("srum") || starts("pcap_") {
         "Network"
     } else if starts("recmd") {
         "Registry"
@@ -474,7 +476,17 @@ fn file(case: &Case, value: &str) -> Result<Profile> {
             if let Some(page) = matched.first() {
                 for row in &page.rows {
                     facts.add("Run count (Prefetch)", cell(page, row, "RunCount").unwrap_or(""));
-                    facts.add("Last run (Prefetch)", cell(page, row, "LastRun").unwrap_or(""));
+                    // Which copy ran: the same name can sit in System32 and in SysWOW64.
+                    let loaded = cell(page, row, "FilesLoaded").unwrap_or("");
+                    let ran = crate::chain::prefetch_path(cell(page, row, "ExecutableName").unwrap_or(""), loaded).map(crate::chain::short_path);
+                    let last = cell(page, row, "LastRun").map(|time| match ran {
+                        Some(path) => match crate::chain::arch_of(path, true) {
+                            "" => format!("{time} ({path})"),
+                            arch => format!("{time} ({path}, {arch})"),
+                        },
+                        None => time.to_string(),
+                    });
+                    facts.add("Last run (Prefetch)", last.unwrap_or_default());
                 }
             }
             let loaded = any(vec![

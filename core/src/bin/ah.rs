@@ -3,17 +3,22 @@
 //!               ah programs <case folder>
 //!               ah extract <evidence> <path pattern> <output folder>
 //!               ah view <case folder> <evidence file>
+//!               ah pcap <capture> <case folder>
+//!               ah zeek <logs folder or file> <case folder>
 use artifacthub_core::evidence::{safe_relpath, Source};
 use artifacthub_core::files::{self, Viewer};
 use artifacthub_core::hive::Hive;
-use artifacthub_core::{case::Case, correlate, engine, links, memory, query, samples};
+use artifacthub_core::{case::Case, correlate, engine, links, memory, pcap, query, samples, zeek};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
        ah trace <case folder> <file|user|value> <what>
        ah programs <case folder>
        ah extract <evidence> <path pattern> <output folder>
-       ah view <case folder> <evidence file>";
+       ah view <case folder> <evidence file>
+       ah pcap <capture> <case folder>
+       ah zeek <logs folder or file> <case folder>
+       ah add <case folder> <file or folder outside the evidence>...";
 
 /// A case that was already parsed; opening must not create an empty one.
 fn existing(folder: &str) -> anyhow::Result<Case> {
@@ -79,11 +84,35 @@ fn memory_run(image: &str, folder: &str, rest: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read a packet capture into the case.
+fn pcap_run(file: &str, folder: &str) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    for problem in pcap::run(&case, &PathBuf::from(file), &|m| println!("{m}"))? {
+        println!("not done: {problem}");
+    }
+    for (table, rows) in query::tables(&case)? {
+        println!("{table}: {rows}");
+    }
+    Ok(())
+}
+
+/// Read Zeek's logs into the case, where a capture's results would go.
+fn zeek_run(logs: &str, folder: &str) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    for problem in zeek::run(&case, &PathBuf::from(logs), &|m| println!("{m}"))? {
+        println!("not done: {problem}");
+    }
+    for (table, rows) in query::tables(&case)? {
+        println!("{table}: {rows}");
+    }
+    Ok(())
+}
+
 /// Compare memory with the disk again and print what stands out.
 fn links_show(folder: &str) -> anyhow::Result<()> {
     let case = Case::open(&PathBuf::from(folder))?;
     links::build(&case)?;
-    for table in ["mem_links", "mem_remote"] {
+    for table in ["mem_links", "mem_remote", "pcap_remote"] {
         let filter = query::Filter::default();
         let Ok(page) = query::page(&case, table, &filter, 0, 12) else { continue };
         println!("{table}: {} rows\n  {}", page.total, page.columns.join(" | "));
@@ -112,6 +141,18 @@ fn collect(folder: &str) -> anyhow::Result<()> {
     for path in zip.missing {
         println!("missing: {path}");
     }
+    Ok(())
+}
+
+/// Take files from outside the evidence into the case, under "case:added/".
+fn add(folder: &str, paths: &[&str]) -> anyhow::Result<()> {
+    let case = Case::open(&PathBuf::from(folder))?;
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let done = artifacthub_core::added::add(&case, &paths, &|m| println!("{m}"))?;
+    for problem in done.problems {
+        println!("note: {problem}");
+    }
+    println!("{} files added", done.files);
     Ok(())
 }
 
@@ -154,9 +195,12 @@ fn main() -> anyhow::Result<()> {
         ["view", folder, path, words] => return view(folder, path, Some(words)),
         ["extract", evidence, pattern, out] => return extract(evidence, pattern, out),
         ["memory", image, folder, rest @ ..] => return memory_run(image, folder, rest),
+        ["pcap", file, folder] => return pcap_run(file, folder),
+        ["zeek", logs, folder] => return zeek_run(logs, folder),
         ["links", folder] => return links_show(folder),
         ["dump", folder, kind, value] => return dump(folder, kind, value),
         ["collect", folder] => return collect(folder),
+        ["add", folder, paths @ ..] if !paths.is_empty() => return add(folder, paths),
         ["trace", ..] | [] | [_] => anyhow::bail!(USAGE),
         _ => {}
     }

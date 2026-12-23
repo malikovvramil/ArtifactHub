@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type FileInfo } from "./api";
+import { DataTable, type Column } from "./DataTable";
 import { Hidden } from "./Hidden";
 import { tip } from "./DataView";
 import { TimeControl } from "./TimeControl";
@@ -39,7 +40,7 @@ function viewsOf(info: FileInfo): { views: View[]; first: View } {
   return { views: [...special, "Text", "Hex", "Details", "Strings"], first };
 }
 
-function dump(bytes: Uint8Array, start: number): string {
+export function dump(bytes: Uint8Array, start: number): string {
   const lines = [];
   for (let at = 0; at < bytes.length; at += 16) {
     let hex = "";
@@ -138,18 +139,17 @@ function TableRows({ path, table, count, offset, setOffset }: RowsProps) {
       <div className="body">
         <div className="grid">
           {data?.error && <p className="error" role="alert">Reading stopped here: {data.error}</p>}
+          {/* Column names can repeat or be empty, so a column is known by its position. */}
           {!data ? <Waiting error={error} /> : (
-            <table>
-              <thead><tr>{data.columns.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
-              <tbody>
-                {data.rows.map((cells, r) => (
-                  <tr key={r} className={selected === r ? "selected" : undefined} tabIndex={0}
-                    onClick={() => setSelected(r)} onKeyDown={(e) => e.key === "Enter" && setSelected(r)}>
-                    {cells.map((cell, i) => <td key={i} title={tip(cell)}>{cell}</td>)}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <DataTable name={`file-rows:${data.columns.join(",").slice(0, 200)} ${data.columns.length}`} rows={data.rows}
+              columns={data.columns.map((name, i): Column<(string | null)[]> => ({
+                id: String(i), title: name || `Column ${i + 1}`, head: name,
+                cell: (cells) => cells[i], td: (cells) => ({ title: tip(cells[i]) }),
+              }))}
+              row={(_, r) => ({
+                className: selected === r ? "selected" : undefined, tabIndex: 0,
+                onClick: () => setSelected(r), onKeyDown: (e) => e.key === "Enter" && setSelected(r),
+              })} />
           )}
           {data && data.rows.length === 0 && <p className="note">No rows.</p>}
         </div>
@@ -326,10 +326,10 @@ export function FileView({ path, onClose, from }: Props) {
           <p>{from ?? info?.path ?? path}</p>
           {info && (
             <p>
-              {sizeText(info.size)} ·{" "}
-              {info.md5_ok === true && "MD5 matches the image"}
-              {info.md5_ok === false && <strong className="bad">MD5 does not match the image</strong>}
-              {info.md5_ok === null && "MD5 not checked"}
+              {sizeText(info.size)}
+              {/* null: the image keeps no MD5 for this file, so there is nothing to compare with. */}
+              {info.md5_ok === true && " · MD5 matches the image"}
+              {info.md5_ok === false && <strong className="bad"> · MD5 does not match the image</strong>}
               {formatOf(info.name, info.mime) && ` · ${formatOf(info.name, info.mime)!.label}`}
               {formatOf(info.name, info.mime)?.mismatch && <strong className="bad"> · the file extension does not match the content</strong>}
             </p>

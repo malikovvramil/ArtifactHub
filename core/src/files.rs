@@ -105,6 +105,15 @@ pub struct Viewer {
 impl Viewer {
     /// `path` is an evidence path, or "case:<relative>" for a file the case made itself.
     pub fn open(&mut self, case: &Case, path: &str) -> Result<Opened> {
+        // A file added to the case is viewed through a checked copy of its own.
+        if path.starts_with(crate::added::ROOT) {
+            if let Some(known) = self.opened.get(path).filter(|o| o.local.is_file()) {
+                return Ok(known.clone());
+            }
+            let opened = crate::added::open(case, path)?;
+            self.opened.insert(path.to_string(), opened.clone());
+            return Ok(opened);
+        }
         if let Some(inside) = path.strip_prefix("case:") {
             let local = case.folder.join(safe_relpath(inside));
             let real = local.canonicalize().context("the file is not there (removed by antivirus?)")?;
