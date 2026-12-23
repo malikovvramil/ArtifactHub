@@ -270,7 +270,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   return (
     <section className="split">
       <DataView source="events" initial={initial} hide={["id", "path", "note"]} onError={onError} onSelect={select}
-        onDeselect={deselect} rowClass={colour ? kindClass : undefined} extra={extra} notice={notice}
+        onDeselect={deselect} rowClass={colour ? kindClass : undefined} minimap={LEGEND} extra={extra} notice={notice}
         viewItems={viewItems} onViewClick={() => NOISE.forEach((n) => count([n]))}
         exportItems={[{ label: "Export tagged", disabled: exporting, run: report }]} />
       {picked && (

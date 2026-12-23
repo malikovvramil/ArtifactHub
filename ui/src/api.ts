@@ -29,6 +29,9 @@ const cleanRule = (r: Rule): Rule | null => {
   const complete = parts.length === (r.op === "between" ? 2 : 1) && parts.every(validTime);
   return timed && !complete ? { ...r, value: "" } : r;
 };
+/** The number of rows, and (slice, artifact, event type, log channel) for each kind a slice holds. */
+export type Strip = [number, [number, string, string, string][]];
+
 export const clean = (f: Filter): Filter => ({
   ...f,
   from: validTime(f.from) ? f.from.trim() : "",
@@ -138,6 +141,8 @@ export const api = {
   samplesCollect: () => invoke<number>("samples_collect", { offline: localStorage.getItem("memoryOffline") === "true" }),
   samplesExport: () => invoke<Zipped>("samples_export"),
   samplesFolder: () => invoke<void>("samples_folder"),
+  // The strip beside the timeline: the number of rows, and what each slice of them holds.
+  timelineOverview: (filter: Filter, slices: number) => invoke<Strip>("timeline_overview", { filter: clean(filter), slices }),
   page: (name: string, filter: Filter, offset: number, limit: number) =>
     invoke<Page>("page", { name, filter: clean(filter), offset, limit }),
   // find: only values containing it, of all of them; rarest: the least frequent first.

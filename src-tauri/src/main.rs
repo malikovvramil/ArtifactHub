@@ -436,6 +436,11 @@ async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: 
 }
 
 #[tauri::command]
+async fn timeline_overview(app: State<'_, App>, filter: query::Filter, slices: i64) -> Answer<(i64, Vec<(i64, String, String, String)>)> {
+    with_case(app, move |case| query::overview(case, &filter, slices.clamp(1, 2000))).await
+}
+
+#[tauri::command]
 async fn facets(app: State<'_, App>, name: String, column: String, filter: query::Filter, find: String, rarest: bool) -> Answer<Vec<(String, i64)>> {
     with_case(app, move |case| query::facets_found(case, &name, &column, &filter, &find, rarest)).await
 }
@@ -642,7 +647,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_case_folder, case_exists, add_files, open_case,cancel, scan, run, memory_plugins, case_memory, memory_run, memory_dump, case_pcap, pcap_run, zeek_run, pcap_follow, samples_list, sample_add, sample_remove,
             samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, script_text, set_tag,
-            tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
+            timeline_overview, tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
             vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,
             mb_has_key, mb_set_key, mb_forget_key, mb_file, mhr_file,
