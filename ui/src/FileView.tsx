@@ -3,6 +3,7 @@ import { api, type FileInfo } from "./api";
 import { Hidden } from "./Hidden";
 import { tip } from "./DataView";
 import { TimeControl } from "./TimeControl";
+import { SideList } from "./SideList";
 import { ArchiveView } from "./views/Archive";
 import { useBack, useLoad, Waiting } from "./views/common";
 import { DetailsView } from "./views/Details";
@@ -16,9 +17,12 @@ import { TextView } from "./views/Text";
 const HEX_PAGE = 16 * 1024;
 const IMAGE_LIMIT = 30 * 1024 * 1024;
 const ROWS = 100;
+// History, bookmarks, cookies, saved logins and messages of the usual programs.
+const WANTED = ["urls", "moz_places", "cookies", "moz_cookies", "logins", "moz_logins", "messages", "message"];
 
 type View = "Registry" | "SQLite" | "Image" | "Document" | "Archive" | "Text" | "Hex" | "Details" | "Strings";
-const OFFICE = /\.(docx|xlsx|pptx|odt)$/i;
+// A dump from memory keeps the name and adds its own ending.
+const OFFICE = /\.(docx|docm|xlsx|xlsm|pptx|pptm|odt|ods|odp)(\.(dat|vacb|img))?$/i;
 
 /** The ways this file can be shown, and the one it opens in. */
 function viewsOf(info: FileInfo): { views: View[]; first: View } {
@@ -127,11 +131,13 @@ function TableRows({ path, table, count, offset, setOffset }: RowsProps) {
   const { data, error } = useLoad(() => api.sqliteRows(path, table, offset, ROWS), `${path} ${offset} ${table}`);
   const [selected, setSelected] = useState<number>();
   const row = selected === undefined ? undefined : data?.rows[selected];
+  const more = count < 0 ? data?.rows.length === ROWS : offset + ROWS < count;
 
   return (
     <div className="main">
       <div className="body">
         <div className="grid">
+          {data?.error && <p className="error" role="alert">Reading stopped here: {data.error}</p>}
           {!data ? <Waiting error={error} /> : (
             <table>
               <thead><tr>{data.columns.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
@@ -166,8 +172,8 @@ function TableRows({ path, table, count, offset, setOffset }: RowsProps) {
       </div>
       <div className="pager">
         <button disabled={offset === 0} onClick={() => { setSelected(undefined); setOffset(Math.max(0, offset - ROWS)); }}>Previous</button>
-        <span>{count === 0 ? "0 rows" : `${offset + 1}–${Math.min(offset + ROWS, count)} of ${count.toLocaleString()}`}</span>
-        <button disabled={offset + ROWS >= count} onClick={() => { setSelected(undefined); setOffset(offset + ROWS); }}>Next</button>
+        <span>{count === 0 ? "0 rows" : count < 0 ? `From row ${offset + 1}; the total cannot be read` : `${offset + 1}–${Math.min(offset + ROWS, count)} of ${count.toLocaleString()}`}</span>
+        <button disabled={!more} onClick={() => { setSelected(undefined); setOffset(offset + ROWS); }}>Next</button>
       </div>
     </div>
   );
@@ -179,19 +185,23 @@ function SqliteView({ path }: { path: string }) {
   const [offset, setOffset] = useState(0);
   if (!data) return <Waiting error={error} />;
   if (data.length === 0) return <p className="note">The database has no tables.</p>;
-  // Open on the first table that holds something.
-  const [table, count] = data.find(([t]) => t === chosen) ?? data.find(([, n]) => n > 0) ?? data[0];
+  // Open on a table an examiner is likely after, else on the largest.
+  const filled = data.filter(([t, n]) => n !== 0 && !/^(sqlite_|meta$|android_metadata$)/.test(t));
+  const [table, count] = data.find(([t]) => t === chosen)
+    ?? WANTED.map((name) => filled.find(([t]) => t === name)).find(Boolean)
+    ?? [...filled].sort((a, b) => b[1] - a[1])[0]
+    ?? data[0];
 
   return (
     <div className="split">
-      <nav className="list" aria-label="Tables">
+      <SideList name="Database tables">
         {data.map(([name, rows]) => (
           <button key={name} title={name} className={name === table ? "selected" : undefined}
             onClick={() => { setChosen(name); setOffset(0); }}>
-            <span>{name}</span><span>{rows.toLocaleString()}</span>
+            <span>{name}</span><span>{rows < 0 ? "?" : rows.toLocaleString()}</span>
           </button>
         ))}
-      </nav>
+      </SideList>
       <TableRows key={table} path={path} table={table} count={count} offset={offset} setOffset={setOffset} />
     </div>
   );
@@ -206,7 +216,7 @@ const FORMATS: Record<string, [string, string]> = {
   "image/webp": ["WebP image", "webp"],
   "image/x-icon": ["Icon", "ico"],
   "application/pdf": ["PDF document", "pdf"],
-  "application/zip": ["ZIP archive (also DOCX, XLSX, JAR)", "zip docx xlsx pptx jar apk odt ods odp xpi nupkg crx epub"],
+  "application/zip": ["ZIP archive (also DOCX, XLSX, JAR)", "zip docx docm dotx xlsx xlsm xlsb xltx pptx pptm vsdx jar war apk odt ods odp xpi nupkg crx epub msix appx kmz whl"],
   "application/x-7z-compressed": ["7-Zip archive", "7z"],
   "application/vnd.rar": ["RAR archive", "rar"],
   "application/x-ole-storage": ["Old Office or Windows compound file", "doc xls ppt msg msi msp db automaticdestinations-ms"],
@@ -217,7 +227,9 @@ const FORMATS: Record<string, [string, string]> = {
 function formatOf(name: string, mime: string) {
   const format = FORMATS[mime];
   if (!format) return null;
-  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  // A file dumped from memory has Volatility's ending after its own name; that is not a disguise.
+  const own = name.replace(/^(file\.0x.*)\.(dat|vacb|img)$/i, "$1");
+  const extension = own.includes(".") ? own.slice(own.lastIndexOf(".") + 1).toLowerCase() : "";
   return { label: format[0], mismatch: extension !== "" && !format[1].split(" ").includes(extension) };
 }
 

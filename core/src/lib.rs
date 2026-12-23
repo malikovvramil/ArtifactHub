@@ -22,9 +22,13 @@ pub mod mhr;
 pub mod native;
 pub mod online;
 pub mod outlook;
+pub mod process;
 pub mod query;
 pub mod signature;
 pub mod skype;
+pub mod stop;
 pub mod toolmgr;
 pub mod virustotal;
 pub mod web;
+
+pub use anyhow;

@@ -34,7 +34,14 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
     picked?.set({ ...EMPTY, rule: { any: false, items: [{ column, op, value }] } });
   const around = (ts: string) => picked?.set({ ...EMPTY, from: shift(ts, -5), to: shift(ts, 5) });
 
-  const report = () => api.report().then((path) => setSaved(`Saved to ${path}`), (e) => onError(String(e)));
+  const [exporting, setExporting] = useState(false);
+  const report = () => {
+    setExporting(true);
+    setSaved("Exporting…");
+    api.report()
+      .then((path) => setSaved(`Saved to ${path}`), (e) => { setSaved(""); onError(String(e)); })
+      .finally(() => setExporting(false));
+  };
   const file = picked?.row.path.split("\\").pop() ?? "";
   // The row's own path column is not shown in the table, so offer it here.
   const open = picked && filePath("path", picked.row.path);
@@ -42,7 +49,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   return (
     <section className="split">
       <DataView source="events" initial={initial} hide={["id", "path", "note"]} onError={onError} onSelect={select}
-        toolbar={<><button onClick={report}>Export tagged</button>{saved && <span className="note">{saved}</span>}</>} />
+        toolbar={<><button disabled={exporting} onClick={report}>Export tagged</button>{saved && <span className="note">{saved}</span>}</>} />
       {picked && (
         <aside>
           <div className="row">

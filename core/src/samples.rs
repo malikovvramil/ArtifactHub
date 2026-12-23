@@ -1,14 +1,16 @@
 //! Files set aside for a closer look elsewhere, and the protected ZIP that carries them.
 //! They are only listed, hashed and copied: nothing here opens or runs them.
 use crate::case::Case;
-use crate::files::Viewer;
-use crate::memory;
+use crate::engine::Progress;
+use crate::files::{Opened, Viewer};
+use crate::{memory, stop};
 use anyhow::{bail, Context, Result};
 use duckdb::params;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use zip::unstable::write::FileOptionsExt;
 use zip::write::SimpleFileOptions;
 
@@ -43,10 +45,15 @@ pub fn list(case: &Case) -> Result<Vec<Sample>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// The viewer is held only while a file is opened, so the app can show other files meanwhile.
+fn open(case: &Case, viewer: &Mutex<Viewer>, path: &str) -> Result<Opened> {
+    viewer.lock().unwrap_or_else(|e| e.into_inner()).open(case, path)
+}
+
 /// `path` is an evidence path or "case:..." for a file the case made.
-pub fn add(case: &Case, viewer: &mut Viewer, path: &str, origin: &str) -> Result<()> {
+pub fn add(case: &Case, viewer: &Mutex<Viewer>, path: &str, origin: &str) -> Result<()> {
     table(case)?;
-    let file = viewer.open(case, path)?;
+    let file = open(case, viewer, path)?;
     let size = std::fs::metadata(&file.local).context("the file is not there (removed by antivirus?)")?.len();
     let sha256 = crate::toolmgr::sha256(&file.local).context("the file could not be read (held by antivirus?)")?;
     case.db.execute("DELETE FROM samples WHERE path = ?", params![file.path])?;
@@ -75,7 +82,7 @@ fn cell(text: &str) -> String {
 
 /// Write every listed file into one ZIP protected with the password above, with a list of
 /// where each came from. The files go from their source straight into the archive.
-pub fn export(case: &Case, viewer: &mut Viewer) -> Result<Zipped> {
+pub fn export(case: &Case, viewer: &Mutex<Viewer>) -> Result<Zipped> {
     let samples = list(case)?;
     if samples.is_empty() {
         bail!("the sample list is empty");
@@ -84,7 +91,17 @@ pub fn export(case: &Case, viewer: &mut Viewer) -> Result<Zipped> {
     std::fs::create_dir_all(&folder)?;
     let stamp: String = crate::engine::utc_text(std::time::SystemTime::now()).chars().filter(|c| c.is_ascii_digit()).take(14).collect();
     let out: PathBuf = folder.join(format!("samples-{stamp}.zip"));
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(&out)?);
+    let written = write_zip(case, viewer, &samples, &out);
+    if written.is_err() {
+        // A half-written ZIP must not be taken for the whole set.
+        let _ = std::fs::remove_file(&out);
+    }
+    let (files, missing) = written?;
+    Ok(Zipped { path: out.to_string_lossy().into_owned(), files, missing })
+}
+
+fn write_zip(case: &Case, viewer: &Mutex<Viewer>, samples: &[Sample], out: &std::path::Path) -> Result<(usize, Vec<String>)> {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(out)?);
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .large_file(true)
@@ -92,7 +109,8 @@ pub fn export(case: &Case, viewer: &mut Viewer) -> Result<Zipped> {
     let mut manifest = String::from("name,source,origin,size,sha256\r\n");
     let (mut files, mut missing) = (0, Vec::new());
     for (number, sample) in samples.iter().enumerate() {
-        let Ok(mut from) = viewer.open(case, &sample.path).and_then(|f| Ok(std::fs::File::open(f.local)?)) else {
+        stop::check()?;
+        let Ok(mut from) = open(case, viewer, &sample.path).and_then(|f| Ok(std::fs::File::open(f.local)?)) else {
             missing.push(sample.path.clone());
             continue;
         };
@@ -107,12 +125,12 @@ pub fn export(case: &Case, viewer: &mut Viewer) -> Result<Zipped> {
     zip.start_file("manifest.csv", options)?;
     zip.write_all(manifest.as_bytes())?;
     zip.finish()?;
-    Ok(Zipped { path: out.to_string_lossy().into_owned(), files, missing })
+    Ok((files, missing))
 }
 
 /// Take what the memory and disk comparison marks as odd: dump each such program and its
 /// injected memory, and add the file of the same path from the disk.
-pub fn collect(case: &Case, viewer: &mut Viewer, offline: bool, progress: &(dyn Fn(&str) + Sync)) -> Result<usize> {
+pub fn collect(case: &Case, viewer: &Mutex<Viewer>, offline: bool, progress: Progress) -> Result<usize> {
     const WORST: usize = 15;
     let marked: Vec<(String, String, String, String, String)> = {
         // Writable memory alone is common in ordinary programs, so it does not count here.
@@ -133,6 +151,7 @@ pub fn collect(case: &Case, viewer: &mut Viewer, offline: bool, progress: &(dyn 
             kinds.push("injected");
         }
         for kind in kinds {
+            stop::check()?;
             progress(&format!("Dumping {kind} of {name} (PID {pid})"));
             match memory::dump(case, kind, pid, offline) {
                 Ok(made) => {
@@ -142,7 +161,10 @@ pub fn collect(case: &Case, viewer: &mut Viewer, offline: bool, progress: &(dyn 
                         }
                     }
                 }
-                Err(error) => progress(&format!("{name} (PID {pid}): {error}")),
+                Err(error) => {
+                    stop::check()?;
+                    progress(&format!("{name} (PID {pid}): {error:#}"));
+                }
             }
         }
         if on_disk == "yes" {
@@ -165,11 +187,15 @@ mod tests {
         let case = Case::open(&dir).unwrap();
         std::fs::create_dir_all(dir.join("dumped")).unwrap();
         std::fs::write(dir.join("dumped").join("a.dmp"), b"not really a program").unwrap();
-        let mut viewer = Viewer::default();
-        add(&case, &mut viewer, "case:dumped/a.dmp", "=1+1").unwrap();
-        add(&case, &mut viewer, "case:dumped/a.dmp", "=1+1").unwrap();
+        let viewer = Mutex::default();
+        add(&case, &viewer, "case:dumped/a.dmp", "=1+1").unwrap();
+        add(&case, &viewer, "case:dumped/a.dmp", "=1+1").unwrap();
         assert_eq!(list(&case).unwrap().len(), 1);
-        let made = export(&case, &mut viewer).unwrap();
+        stop::follow(std::sync::Arc::new(true.into()));
+        assert!(export(&case, &viewer).is_err());
+        assert_eq!(std::fs::read_dir(dir.join("samples")).unwrap().count(), 0, "no half ZIP is left");
+        stop::follow(Default::default());
+        let made = export(&case, &viewer).unwrap();
         assert_eq!((made.files, made.missing.len()), (1, 0));
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&made.path).unwrap()).unwrap();
         assert!(zip.by_name("01_a.dmp").is_err(), "the password is needed");

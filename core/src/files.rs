@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 const MAX_READ: u64 = 32 << 20;
 const MAX_TEXT: u64 = 1 << 20;
 const MAX_CELL: usize = 4000;
+/// How much of a file is read to tell what it is.
+const SAMPLE: usize = 8192;
 
 #[derive(Debug, Serialize)]
 pub struct Info {
@@ -35,6 +37,9 @@ pub struct Text {
 pub struct Rows {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// Why reading stopped before the end; the rows above were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -92,7 +97,8 @@ impl Evidence {
 /// Keeps the evidence listing and the copies made so far while a case is open.
 #[derive(Default)]
 pub struct Viewer {
-    evidence: Option<Evidence>,
+    /// The evidence path and the listing read from it.
+    evidence: Option<(String, Evidence)>,
     opened: HashMap<String, Opened>,
 }
 
@@ -107,17 +113,22 @@ impl Viewer {
             }
             return Ok(Opened { path: path.to_string(), local, md5_ok: None });
         }
+        let folder: String = case
+            .db
+            .query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get(0))
+            .map_err(|_| anyhow!("the case has no evidence yet"))?;
+        // A run may have given the case other evidence since the listing was read.
+        if self.evidence.as_ref().is_some_and(|(from, _)| *from != folder) {
+            *self = Viewer::default();
+        }
         if let Some(known) = self.opened.get(path).filter(|o| o.local.is_file()) {
             return Ok(known.clone());
         }
         if self.evidence.is_none() {
-            let folder: String = case
-                .db
-                .query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get(0))
-                .map_err(|_| anyhow!("the case has no evidence yet"))?;
-            self.evidence = Some(Evidence::open(Path::new(&folder))?);
+            let listing = Evidence::open(Path::new(&folder))?;
+            self.evidence = Some((folder, listing));
         }
-        let evidence = self.evidence.as_ref().expect("just opened");
+        let evidence = &self.evidence.as_ref().expect("just opened").1;
         let item = evidence.find(path).ok_or_else(|| anyhow!("this file is not in the evidence"))?;
         let key = format!("{:x}", Sha256::digest(item.path.as_bytes()));
         let folder = case.folder.join("view").join(&key[..16]);
@@ -198,7 +209,16 @@ fn utf16(head: &[u8]) -> Option<bool> {
     (pairs >= 8 && zeros * 10 >= pairs * 9).then_some(true)
 }
 
-fn sniff(head: &[u8]) -> (&'static str, &'static str) {
+/// A small file taken from memory is zero-filled to a whole page, and the filling says nothing
+/// about what it holds. Returns the bytes without it: for 8-bit text, and kept to an even length
+/// for UTF-16.
+fn unpadded(data: &[u8]) -> (&[u8], &[u8]) {
+    let end = data.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    (&data[..end], &data[..data.len().min(end + end % 2)])
+}
+
+/// `whole` when `head` is the entire file.
+fn sniff(head: &[u8], whole: bool) -> (&'static str, &'static str) {
     if head.starts_with(b"SQLite format 3\0") {
         return ("sqlite", "");
     }
@@ -235,11 +255,16 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
     if let Some((_, mime)) = other.iter().find(|(magic, _)| head.starts_with(magic)) {
         return ("binary", mime);
     }
-    if utf16(head).is_some() {
+    let (narrow, wide) = if whole { unpadded(head) } else { (head, head) };
+    // Nothing but zeros is not text.
+    if narrow.is_empty() && !head.is_empty() {
+        return ("binary", "");
+    }
+    if utf16(wide).is_some() {
         return ("text", "");
     }
-    let odd = head.iter().filter(|b| **b < 0x20 && !matches!(**b, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B)).count();
-    if !head.contains(&0) && odd * 100 <= head.len() {
+    let odd = narrow.iter().filter(|b| **b < 0x20 && !matches!(**b, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B)).count();
+    if !narrow.contains(&0) && odd * 100 <= narrow.len() {
         ("text", "")
     } else {
         ("binary", "")
@@ -248,14 +273,22 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
 
 /// Text of a file's bytes; None when it does not read as text.
 pub fn decode(data: &[u8]) -> Option<String> {
-    if sniff(&data[..data.len().min(8192)]).0 != "text" {
+    if sniff(&data[..data.len().min(SAMPLE)], data.len() <= SAMPLE).0 != "text" {
         return None;
     }
     Some(as_text(data))
 }
 
-fn as_text(data: &[u8]) -> String {
-    match utf16(&data[..data.len().min(8192)]) {
+fn as_text(mut data: &[u8]) -> String {
+    if data.len() <= SAMPLE {
+        let (narrow, wide) = unpadded(data);
+        if utf16(wide).is_some() {
+            data = wide;
+        } else if !narrow.is_empty() {
+            data = narrow;
+        }
+    }
+    match utf16(&data[..data.len().min(SAMPLE)]) {
         Some(little) => {
             let marked = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
             let units = data[if marked { 2 } else { 0 }..]
@@ -277,7 +310,7 @@ pub fn bytes(local: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
 
 pub fn info(file: &Opened) -> Result<Info> {
     let size = std::fs::metadata(&file.local).context("the copy is gone (removed by antivirus?)")?.len();
-    let (kind, mime) = sniff(&bytes(&file.local, 0, 8192)?);
+    let (kind, mime) = sniff(&bytes(&file.local, 0, SAMPLE as u64)?, size <= SAMPLE as u64);
     let name = file.local.file_name().unwrap_or_default().to_string_lossy().into_owned();
     Ok(Info { path: file.path.clone(), name, size, kind, mime, md5_ok: file.md5_ok })
 }
@@ -327,20 +360,33 @@ pub fn sqlite_rows(local: &Path, table: &str, offset: i64, limit: i64) -> Result
     let width = columns.len();
     let mut query = statement.query([])?;
     let mut rows = Vec::new();
-    while let Some(row) = query.next()? {
+    let error = loop {
+        let row = match query.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break None,
+            // One damaged page must not hide what was read before it.
+            Err(e) if !rows.is_empty() => break Some(e.to_string()),
+            Err(e) => return Err(e.into()),
+        };
         let mut cells = Vec::with_capacity(width);
         for at in 0..width {
             cells.push(match row.get_ref(at)? {
                 ValueRef::Null => None,
                 ValueRef::Integer(v) => Some(v.to_string()),
                 ValueRef::Real(v) => Some(v.to_string()),
-                ValueRef::Text(v) => Some(String::from_utf8_lossy(v).chars().take(MAX_CELL).collect()),
+                ValueRef::Text(v) => Some(cell(&String::from_utf8_lossy(v))),
                 ValueRef::Blob(v) => Some(format!("<{} bytes of binary data>", v.len())),
             });
         }
         rows.push(cells);
-    }
-    Ok(Rows { columns, rows })
+    };
+    Ok(Rows { columns, rows, error })
+}
+
+/// A value as shown; a long one says that it was cut.
+fn cell(text: &str) -> String {
+    let Some((end, _)) = text.char_indices().nth(MAX_CELL) else { return text.to_string() };
+    format!("{}… [cut: {MAX_CELL} of {} characters]", &text[..end], text.chars().count())
 }
 
 /// A copy in <case>/export/files for use outside the app; never replaces an earlier one.
@@ -371,6 +417,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_filled_small_text_is_text() {
+        let padded = |text: &[u8]| {
+            let mut data = text.to_vec();
+            data.resize(4096, 0);
+            data
+        };
+        assert_eq!(decode(&padded(b"@echo off\r\n")).as_deref(), Some("@echo off\r\n"));
+        let wide: Vec<u8> = "Write-Host hello".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode(&padded(&wide)).as_deref(), Some("Write-Host hello"));
+        assert_eq!(decode(&padded(b"")), None);
+        assert_eq!(decode(&padded(b"ab\0\0cd")), None);
+        // Past the sample the rest of the file is unknown, so zeros count as before.
+        let mut long = b"text".to_vec();
+        long.resize(SAMPLE + 1, 0);
+        assert_eq!(decode(&long), None);
+    }
+
+    #[test]
+    fn rows_before_a_damaged_page_are_kept_and_long_values_say_so() {
+        let dir = std::env::temp_dir().join(format!("ah-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA page_size = 512; CREATE TABLE t(a TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (?1)", ["é".repeat(MAX_CELL + 5)]).unwrap();
+        for n in 0..200 {
+            db.execute("INSERT INTO t VALUES (?1)", [format!("row {n:03} {}", "x".repeat(40))]).unwrap();
+        }
+        drop(db);
+        let whole = sqlite_rows(&path, "t", 0, 1000).unwrap();
+        assert_eq!((whole.rows.len(), whole.error), (201, None));
+        let shown = whole.rows[0][0].as_deref().unwrap();
+        assert!(shown.ends_with("é… [cut: 4000 of 4005 characters]"), "{shown}");
+        // The last page holds the last rows; spoil it.
+        let mut data = std::fs::read(&path).unwrap();
+        let last = data.len() - 512;
+        data[last..].fill(0xAB);
+        std::fs::write(&path, data).unwrap();
+        let part = sqlite_rows(&path, "t", 0, 1000).unwrap();
+        assert!(!part.rows.is_empty() && part.rows.len() < 201, "{}", part.rows.len());
+        assert!(part.error.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_file_is_found_read_and_copied() {
         let dir = std::env::temp_dir().join(format!("ah-view-{}", std::process::id()));
         let evidence = dir.join("evidence").join("Users").join("ann");
@@ -393,6 +484,13 @@ mod tests {
         assert_ne!(save_copy(&case, &note).unwrap(), first);
         assert!(viewer.open(&case, "Users/ann/missing.txt").is_err());
         assert!(viewer.open(&case, "case:../evidence/Users/ann/note.txt").is_err());
+        // Other evidence in the case: the same name must not give the earlier copy.
+        let other = dir.join("other").join("Users").join("ann");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("note.txt"), "another").unwrap();
+        case.set("evidence", &dir.join("other").to_string_lossy()).unwrap();
+        let second = viewer.open(&case.another().unwrap(), r"C:\Users\Ann\note.txt").unwrap();
+        assert_eq!(text(&second.local).unwrap().text, "another");
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
     }

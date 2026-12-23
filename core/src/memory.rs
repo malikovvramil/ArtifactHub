@@ -2,20 +2,19 @@
 //! "mem_", so a disk run and a memory run of one case leave each other alone.
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Event, Output, Tool};
-use crate::engine::{parallel, record, utc_text, workers, Progress};
+use crate::engine::{parallel, record, utc_text, workers, Progress, TIMEOUT};
 use crate::ingest::{self, columns, quote, tool_tables};
-use crate::toolmgr;
+use crate::{process, stop, toolmgr};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 const PLUGINS: &str = include_str!("../memory.yaml");
 /// vol.exe of the official 2.28.2 release. It is not signed, so the file itself is pinned.
 const VOL_SHA256: &str = "c8d6e74cbb68326c8f42f2bd6d01643e5963e4c19d715f10a7a5ee6e41b421d4";
-const TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Plugin {
@@ -123,12 +122,13 @@ struct Done {
 
 /// One plugin: its table goes to <out>/<id>.csv, everything it says to <out>/tool.log.
 fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
+    stop::check()?;
     if out.exists() {
         std::fs::remove_dir_all(out)?;
     }
     std::fs::create_dir_all(out)?;
     let csv = out.join(format!("{}.csv", plugin.id));
-    let mut child = toolmgr::hidden(
+    let child = toolmgr::hidden(
         Command::new(&setup.exe).args(&setup.args).arg("-o").arg(out).arg(&plugin.plugin).args(&plugin.args),
     )
     .current_dir(out)
@@ -137,18 +137,7 @@ fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
     .stderr(std::fs::File::create(out.join("tool.log"))?)
     .spawn()
     .context("Volatility could not be started")?;
-    let started = Instant::now();
-    let code = loop {
-        if let Some(exit) = child.try_wait()? {
-            break exit.code().unwrap_or(-1);
-        }
-        if started.elapsed() > TIMEOUT {
-            child.kill()?;
-            child.wait()?;
-            break -2;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let code = process::wait(child, TIMEOUT)?;
     // The table has to start with its header line.
     let text = std::fs::read(&csv)?;
     match text.iter().position(|b| !b.is_ascii_whitespace()) {
@@ -220,30 +209,71 @@ fn tidy(case: &Case, table: &str) -> Result<()> {
     Ok(())
 }
 
-fn store(case: &Case, done: Done, sha256: &str, progress: Progress) -> Result<bool> {
+/// Put one plugin's result in the case; returns what went wrong, if anything did.
+fn store(case: &Case, done: Done, sha256: &str, progress: Progress) -> Result<Option<String>> {
     let tool = done.plugin.tool();
     let csv = done.out.join(format!("{}.csv", done.plugin.id));
+    let mut problem = None;
     let (status, code) = match &done.outcome {
         Ok(0) if !csv.is_file() => ("no output", Some(0)),
         Ok(0) => ("ok", Some(0)),
-        Ok(code) => ("failed", Some(*code)),
+        Ok(code) => {
+            let why = if *code == -2 { "stopped after an hour".to_string() } else { complaint(&done.out) };
+            problem = Some(format!("{}: failed: {why}", tool.name));
+            ("failed", Some(*code))
+        }
         Err(error) => {
-            progress(&format!("{}: failed: {error}", tool.name));
+            let said = format!("{}: failed: {error:#}", tool.name);
+            progress(&said);
+            problem = Some(said);
             ("failed", None)
         }
     };
     drop_table(case, &tool.id)?;
     let log = done.out.join("tool.log");
     let job = record(case, &tool, sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
-    let ok = status != "failed";
-    if ok && csv.is_file() {
+    if status != "failed" && csv.is_file() {
         let loaded = ingest::load_csv(case, &job, &tool, &csv, None).and_then(|()| tidy(case, &tool.id));
         if let Err(error) = loaded {
-            progress(&format!("{}: could not load its table: {error}", tool.name));
+            let said = format!("{}: could not load its table: {error:#}", tool.name);
+            progress(&said);
+            problem = Some(said);
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;
         }
     }
-    Ok(ok)
+    Ok(problem)
+}
+
+/// The first plugin, "info", has to succeed before anything else is believed.
+fn readable(info: &Done) -> Result<()> {
+    if matches!(info.outcome, Ok(0)) {
+        return Ok(());
+    }
+    let why = info.outcome.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_else(|| complaint(&info.out));
+    Err(anyhow!("this could not be read as a Windows memory image. {why}"))
+}
+
+/// Put what the plugins made into the case; returns those that failed. `results` starts with
+/// "info", and nothing already in the case is touched unless it read the image.
+fn load(case: &Case, options: &Options, results: Vec<Done>, sha256: &str, progress: Progress) -> Result<Vec<String>> {
+    readable(results.first().context("no info plugin")?)?;
+    ingest::clear_events(case)?;
+    // What was read from another image must not stay beside the new results.
+    // The same file typed with other slashes is still the same image.
+    let same = |path: &Path| std::path::absolute(path).map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let previous: Option<String> = case.db.query_row("SELECT value FROM info WHERE key = 'memory'", [], |r| r.get(0)).ok();
+    if previous.is_some_and(|p| same(Path::new(&p)) != same(options.image)) {
+        for table in tool_tables(case)?.iter().filter(|t| t.starts_with("mem_")) {
+            drop_table(case, table)?;
+        }
+    }
+    case.set("memory", &std::path::absolute(options.image)?.to_string_lossy())?;
+    case.set("memory_pagefile", &options.pagefile.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
+    let mut failed = Vec::new();
+    for done in results {
+        failed.extend(store(case, done, sha256, progress)?);
+    }
+    Ok(failed)
 }
 
 /// The last thing Volatility said, which is where it explains a failure.
@@ -253,8 +283,10 @@ fn complaint(out: &Path) -> String {
     lines[lines.len().saturating_sub(6)..].join(" ")
 }
 
-/// Run the chosen plugins on a memory image. Tables of plugins not chosen are kept.
-pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) -> Result<()> {
+/// Run the chosen plugins on a memory image; returns those that failed. Tables of plugins not
+/// chosen are kept. The case is changed only after every plugin has ended, so a cancelled run or
+/// a file that is not a memory image leaves the previous results as they were.
+pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) -> Result<Vec<String>> {
     let total = Instant::now();
     if !options.image.is_file() {
         bail!("choose the memory image file");
@@ -268,16 +300,6 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     if let Some(unknown) = only.iter().find(|id| !all.iter().any(|p| &p.id == *id)) {
         bail!("unknown plugin: {unknown}");
     }
-    // What was read from another image must not stay beside the new results.
-    // The same file typed with other slashes is still the same image.
-    let same = |path: &Path| std::path::absolute(path).map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let image = std::path::absolute(options.image)?.to_string_lossy().into_owned();
-    let previous: Option<String> = case.db.query_row("SELECT value FROM info WHERE key = 'memory'", [], |r| r.get(0)).ok();
-    if previous.is_some_and(|p| same(Path::new(&p)) != same(options.image)) {
-        for table in tool_tables(case)?.iter().filter(|t| t.starts_with("mem_")) {
-            drop_table(case, table)?;
-        }
-    }
     // The first plugin runs alone: it shows the image can be read and fetches the symbols once.
     let first = all.iter().find(|p| p.id == "info").context("no info plugin")?.clone();
     progress(&format!(
@@ -285,34 +307,31 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
         if options.offline { "" } else { " (Windows symbols are downloaded from Microsoft the first time)" }
     ));
     let done = run_plugin(&setup, &case.folder, first);
-    if !matches!(done.outcome, Ok(0)) {
-        let why = done.outcome.as_ref().err().map(|e| e.to_string()).unwrap_or_else(|| complaint(&done.out));
-        return Err(anyhow!("this could not be read as a Windows memory image. {why}"));
-    }
-    case.set("memory", &image)?;
-    case.set("memory_pagefile", &options.pagefile.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
-    store(case, done, &setup.sha256, progress)?;
+    stop::check()?;
+    readable(&done)?;
 
     let rest: Vec<Plugin> = all.into_iter().filter(|p| p.id != "info" && only.contains(&p.id)).collect();
     let count = rest.len();
-    let mut finished = 0;
+    let mut results = vec![done];
     let folder = case.folder.clone();
     parallel(
         rest,
         workers(3),
         |plugin| run_plugin(&setup, &folder, plugin),
-        // Each table is loaded as soon as its plugin ends.
         |done: Done| {
-            finished += 1;
-            let (name, seconds, out) = (done.plugin.id.clone(), done.seconds, done.out.clone());
-            if store(case, done, &setup.sha256, progress)? {
+            let (name, seconds, finished) = (&done.plugin.id, done.seconds, results.len());
+            if matches!(done.outcome, Ok(0)) {
                 progress(&format!("Memory: {name} finished in {seconds:.1} s ({finished}/{count})"));
             } else {
-                progress(&format!("Memory: {name} failed ({finished}/{count}): {}", complaint(&out)));
+                progress(&format!("Memory: {name} failed ({finished}/{count}): {}", complaint(&done.out)));
             }
+            results.push(done);
             Ok(())
         },
     )?;
+    stop::check()?;
+    progress("Loading results");
+    let failed = load(case, options, results, &setup.sha256, progress)?;
     progress("Building timeline");
     let mut every = load_all()?;
     every.extend(tools()?);
@@ -320,7 +339,7 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     progress("Comparing memory with the disk");
     crate::links::build(case)?;
     progress(&format!("Memory analysed in {:.1} s", total.elapsed().as_secs_f32()));
-    Ok(())
+    Ok(failed)
 }
 
 /// What can be taken out of the image: a file by its filescan offset, or parts of a process by PID.
@@ -370,46 +389,88 @@ pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<S
     let inside = format!("dumped/{kind}-{value}");
     let into = case.folder.join(&inside);
     let notes = case.folder.join("output").join("mem_dump").join(format!("{kind}-{value}"));
-    for folder in [&into, &notes] {
-        if folder.exists() {
-            std::fs::remove_dir_all(folder)?;
-        }
-        std::fs::create_dir_all(folder)?;
+    if notes.exists() {
+        std::fs::remove_dir_all(&notes)?;
     }
+    std::fs::create_dir_all(&notes)?;
+    // What an earlier dump of the same thing gave is set aside until this one has something.
+    let before = case.folder.join(format!("{inside}.before"));
+    if into.exists() {
+        if before.exists() {
+            std::fs::remove_dir_all(&before)?;
+        }
+        std::fs::rename(&into, &before)?;
+    }
+    std::fs::create_dir_all(&into)?;
     let tool = Tool { id: "mem_dump".into(), name: format!("Memory dump: {kind} {value}"), ..Plugin::default().tool() };
-    let mut made = Vec::new();
-    for words in &tries {
-        let started = utc_text(SystemTime::now());
-        let log = notes.join("tool.log");
-        let status = toolmgr::hidden(Command::new(&setup.exe).args(&setup.args).arg("-o").arg(&into).args(words))
-            .current_dir(&notes)
-            .stdin(Stdio::null())
-            .stdout(std::fs::File::create(notes.join("listing.csv"))?)
-            .stderr(std::fs::File::create(&log)?)
-            .status()
-            .context("Volatility could not be started")?;
-        made = std::fs::read_dir(&into)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .map(|e| format!("case:{inside}/{}", e.file_name().to_string_lossy()))
-            .collect();
-        made.sort();
-        let command = format!("{} {} {}", setup.exe.display(), setup.args.join(" "), words.join(" "));
-        let outcome = if made.is_empty() { "no output" } else { "ok" };
-        record(case, &tool, &setup.sha256, &command, outcome, status.code(), &started, &log.to_string_lossy())?;
-        if !made.is_empty() {
-            break;
+    let made = (|| {
+        for words in &tries {
+            stop::check()?;
+            let started = utc_text(SystemTime::now());
+            let log = notes.join("tool.log");
+            let child = toolmgr::hidden(Command::new(&setup.exe).args(&setup.args).arg("-o").arg(&into).args(words))
+                .current_dir(&notes)
+                .stdin(Stdio::null())
+                .stdout(std::fs::File::create(notes.join("listing.csv"))?)
+                .stderr(std::fs::File::create(&log)?)
+                .spawn()
+                .context("Volatility could not be started")?;
+            let code = process::wait(child, TIMEOUT)?;
+            let mut made: Vec<String> = std::fs::read_dir(&into)?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| format!("case:{inside}/{}", e.file_name().to_string_lossy()))
+                .collect();
+            made.sort();
+            let command = format!("{} {} {}", setup.exe.display(), setup.args.join(" "), words.join(" "));
+            let outcome = if code == -2 { "failed" } else if made.is_empty() { "no output" } else { "ok" };
+            record(case, &tool, &setup.sha256, &command, outcome, Some(code), &started, &log.to_string_lossy())?;
+            // A file cut off by the time limit must not pass for the whole one.
+            if code == -2 {
+                bail!("the dump was stopped after an hour");
+            }
+            if !made.is_empty() {
+                return Ok(made);
+            }
+        }
+        bail!("nothing came out: that part is not in this memory image, or antivirus removed it")
+    })();
+    if made.is_ok() {
+        // Left behind if antivirus holds it; the next dump removes it.
+        let _ = std::fs::remove_dir_all(&before);
+    } else {
+        let _ = std::fs::remove_dir_all(&into);
+        if before.exists() {
+            let _ = std::fs::rename(&before, &into);
         }
     }
-    if made.is_empty() {
-        bail!("nothing came out: that part is not in this memory image, or antivirus removed it");
-    }
-    Ok(made)
+    made
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_not_a_memory_image_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("ah-memory-load-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        case.db.execute_batch("CREATE TABLE mem_pslist(PID VARCHAR); INSERT INTO mem_pslist VALUES ('4')").unwrap();
+        case.set("memory", "C:/old.mem").unwrap();
+        let info = |code| {
+            let plugin = plugins().unwrap().into_iter().find(|p| p.id == "info").unwrap();
+            Done { plugin, command: String::new(), out: dir.join("out"), started: utc_text(SystemTime::now()), outcome: Ok(code), seconds: 0.0 }
+        };
+        let image = dir.join("new.mem");
+        let options = Options { image: &image, pagefile: None, offline: true };
+        assert!(load(&case, &options, vec![info(1)], "", &|_| {}).is_err());
+        assert_eq!(tool_tables(&case).unwrap(), ["mem_pslist"]);
+        // Read successfully, another image does replace what was there.
+        assert_eq!(load(&case, &options, vec![info(0)], "", &|_| {}).unwrap(), Vec::<String>::new());
+        assert!(tool_tables(&case).unwrap().is_empty());
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn output_is_tidied_and_reaches_the_timeline() {

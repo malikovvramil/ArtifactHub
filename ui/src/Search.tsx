@@ -26,13 +26,19 @@ export function Search({ active, request, onOpen, onError }: Props) {
     if (active) box.current?.focus();
   }, [active]);
 
+  const latest = useRef(0);
   const run = async (filter: Filter) => {
+    const id = ++latest.current;
     setBusy(true);
+    setHits(undefined);
     onError("");
     try {
-      setHits(await api.search(filter));
+      const found = await api.search(filter);
+      if (id !== latest.current) return;
+      setHits(found);
       setAsked(filter);
     } catch (error) {
+      if (id !== latest.current) return;
       onError(String(error));
     }
     setBusy(false);

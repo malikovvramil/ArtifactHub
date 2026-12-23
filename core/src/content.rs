@@ -1,6 +1,6 @@
 //! The text inside users' own files, so a search finds words and not just names.
 use crate::evidence::{Item, Source};
-use crate::{docs, files, ingest, native};
+use crate::{docs, files, ingest, native, stop};
 use anyhow::Result;
 use std::path::Path;
 
@@ -23,6 +23,7 @@ pub fn index(source: &Source, items: &[&Item], out: &Path) -> Result<Indexed> {
     let mut rows = Vec::new();
     let mut too_large = 0;
     for item in items {
+        stop::check()?;
         let name = item.path.rsplit('/').next().unwrap_or("");
         let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
         if item.size == 0 || BINARY.contains(&extension.as_str()) || name.ends_with(".FileSlack") || name == "$I30" {

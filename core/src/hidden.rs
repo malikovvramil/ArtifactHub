@@ -501,6 +501,7 @@ pub fn scan(source: &Source, items: &[&Item], out: &Path) -> Result<Scanned> {
     let mut rows = Vec::new();
     let (mut read, mut too_large) = (0, 0);
     for item in items {
+        crate::stop::check()?;
         let name = item.path.rsplit('/').next().unwrap_or("");
         // Office lock files and Recycle Bin index records borrow other files' extensions.
         let borrowed = name.starts_with("~$") || (name.starts_with("$I") && item.path.contains("$Recycle.Bin"));

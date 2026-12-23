@@ -2,7 +2,7 @@
 //! up to 1000 hashes per connection, free for non-commercial use. The query is plain text.
 //! https://hash.cymru.com/docs_whois
 use crate::evidence::{unix_time, Item, Source};
-use crate::{ingest, native, web};
+use crate::{ingest, native, stop, web};
 use anyhow::{bail, Context, Result};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap};
@@ -75,6 +75,7 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
     std::fs::create_dir_all(out)?;
     let mut files = Vec::new();
     for item in items {
+        stop::check()?;
         if item.size == 0 || item.path.ends_with(".FileSlack") {
             continue;
         }
@@ -85,6 +86,7 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
     let hashes: Vec<&str> = hashes.into_iter().collect();
     let mut found = HashMap::new();
     for batch in hashes.chunks(BATCH) {
+        stop::check()?;
         found.extend(ask(batch)?);
     }
     let mut rows: Vec<Vec<String>> = files

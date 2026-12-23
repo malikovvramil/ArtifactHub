@@ -27,11 +27,13 @@ button.selected, header nav button.selected { border-color: var(--accent); color
 .pane.off { visibility: hidden; }
 .page { overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; align-items: flex-start; }
 .page label { display: flex; flex-direction: column; gap: 4px; width: min(860px, 100%); }
+/* A page scrolls; without this, boxes with their own scrolling (the log) are squeezed to a sliver instead. */
+.page > * { flex-shrink: 0; }
 .row { display: flex; gap: 6px; }
 .row input { flex: 1; min-width: 0; }
 .split { display: flex; }
 .main { display: flex; flex-direction: column; min-width: 0; }
-.toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
+.toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); flex-shrink: 0; max-height: 45%; overflow: auto; }
 .check { display: flex; align-items: center; gap: 4px; }
 .grid { flex: 1; overflow: auto; }
 table { border-collapse: collapse; }
@@ -42,11 +44,16 @@ th { position: sticky; top: 0; background: var(--panel); font-weight: 600; }
 .grid tbody tr:hover, tr.selected { background: var(--panel); }
 tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
 tr.muted, .note, dt { color: var(--dim); }
-.note { padding: 0 10px; }
+.note { padding: 0 10px; min-width: 0; overflow-wrap: anywhere; }
 .pager { display: flex; gap: 10px; align-items: center; padding: 6px 8px; border-top: 1px solid var(--line); }
 .list { width: 300px; overflow: auto; border-right: 1px solid var(--line); }
 .list button { display: flex; justify-content: space-between; gap: 8px; width: 100%; border-width: 0 0 1px; border-radius: 0; text-align: left; }
 .list span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.list { flex-shrink: 0; }
+.list button.side-toggle { display: flex; width: max-content; margin: 4px 4px 0 auto; padding: 4px 6px; border: 0; color: var(--dim); }
+.list.closed { width: 36px; overflow: hidden; }
+.list.closed > :not(.side-toggle) { display: none; }
+.list.closed button.side-toggle { margin-inline: auto; }
 aside { width: 360px; overflow: auto; border-left: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 aside label { display: flex; flex-direction: column; gap: 3px; }
 dl { margin: 0; }
@@ -135,6 +142,7 @@ dd.long { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; ma
 .viewer::backdrop { background: rgb(0 0 0 / 0.45); }
 .viewer-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .viewer-head > div:first-child { min-width: 0; word-break: break-all; user-select: text; }
+.viewer-head > .row { flex-shrink: 0; }
 .viewer-head h2 { margin: 0; font-size: 15px; }
 .viewer-head p { margin: 2px 0 0; color: var(--dim); }
 .bad { color: light-dark(#a4161a, #ff8a8a); }
@@ -150,3 +158,8 @@ details summary { cursor: pointer; margin: 4px 0; }
 .page .checks, .page details { width: min(860px, 100%); }
 .samples td { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .note button { margin-left: 8px; }
+.busy { position: sticky; bottom: -16px; align-self: stretch; margin: 0 0 -16px; padding: 8px 10px; display: flex; align-items: center; gap: 10px; background: var(--panel); border-top: 1px solid var(--line); }
+.busy progress { width: 260px; flex-shrink: 0; accent-color: var(--accent); }
+.busy > * { white-space: nowrap; }
+.busy .last { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+.samples td:nth-child(4) { max-width: 260px; white-space: normal; word-break: break-all; }

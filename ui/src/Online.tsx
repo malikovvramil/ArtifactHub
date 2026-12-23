@@ -169,6 +169,7 @@ function VtBatch() {
       {hasKey && batch.running && (
         <>
           <p role="status">Asked {batch.done} of {batch.total}, about {minutes(batch.total - batch.done)} min left.</p>
+          <progress value={batch.done} max={batch.total} />
           <button onClick={stopVt}>Stop</button>
         </>
       )}

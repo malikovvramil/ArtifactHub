@@ -1,12 +1,14 @@
 //! MalwareBazaar (abuse.ch): a collection of malware samples, so a listed file is a strong sign and
 //! an unlisted one says nothing. Needs the examiner's own free key; not-for-profit use.
 //! https://bazaar.abuse.ch/api/
+use crate::engine::Progress;
 use crate::evidence::{Item, Source};
-use crate::{ingest, native, web};
+use crate::{ingest, native, stop, web};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const KEY: &str = "mb";
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
@@ -69,16 +71,21 @@ fn read(status: u16, body: &str) -> Result<Report> {
 }
 
 /// Look up every chosen file, one request per hash, and write `bazaar.csv`.
-pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
+pub fn check(source: &Source, items: &[&Item], out: &Path, progress: Progress) -> Result<Asked> {
     web::key(KEY)?;
     std::fs::create_dir_all(out)?;
     let mut answers: HashMap<String, Option<Report>> = HashMap::new();
     let mut files = Vec::new();
     let mut problem = None;
     let mut failed_in_a_row = 0;
-    for item in items {
-        if item.size == 0 || item.path.ends_with(".FileSlack") {
-            continue;
+    let chosen: Vec<&&Item> = items.iter().filter(|i| i.size > 0 && !i.path.ends_with(".FileSlack")).collect();
+    let mut said = Instant::now();
+    for (number, item) in chosen.iter().enumerate() {
+        stop::check()?;
+        // One request a file takes a while, so it says how far it is.
+        if number + 1 == chosen.len() || said.elapsed() >= Duration::from_secs(2) {
+            progress(&format!("MalwareBazaar: {} of {}", number + 1, chosen.len()));
+            said = Instant::now();
         }
         let sha256 = (item.size <= MAX_SIZE).then(|| source.read(item).ok()).flatten().map(|d| format!("{:x}", Sha256::digest(&d)));
         if let Some(hash) = &sha256 {

@@ -18,7 +18,7 @@ const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
 /// A case that was already parsed; opening must not create an empty one.
 fn existing(folder: &str) -> anyhow::Result<Case> {
     let folder = PathBuf::from(folder);
-    if !folder.join("case.duckdb").is_file() {
+    if !Case::exists(&folder) {
         anyhow::bail!("no case in {}", folder.display());
     }
     Case::open(&folder)
@@ -70,7 +70,9 @@ fn memory_run(image: &str, folder: &str, rest: &[&str]) -> anyhow::Result<()> {
     }
     let case = Case::open(&PathBuf::from(folder))?;
     let options = memory::Options { image: &PathBuf::from(image), pagefile: pagefile.as_deref(), offline: false };
-    memory::run(&case, &options, &only, &|m| println!("{m}"))?;
+    for problem in memory::run(&case, &options, &only, &|m| println!("{m}"))? {
+        println!("not done: {problem}");
+    }
     for (table, rows) in query::tables(&case)? {
         println!("{table}: {rows}");
     }
@@ -103,9 +105,9 @@ fn dump(folder: &str, kind: &str, value: &str) -> anyhow::Result<()> {
 /// Dump what stands out and write the protected ZIP.
 fn collect(folder: &str) -> anyhow::Result<()> {
     let case = Case::open(&PathBuf::from(folder))?;
-    let mut viewer = files::Viewer::default();
-    let added = samples::collect(&case, &mut viewer, false, &|m| println!("{m}"))?;
-    let zip = samples::export(&case, &mut viewer)?;
+    let viewer = Default::default();
+    let added = samples::collect(&case, &viewer, false, &|m| println!("{m}"))?;
+    let zip = samples::export(&case, &viewer)?;
     println!("{added} added; {} files in {} (password: {})", zip.files, zip.path, samples::PASSWORD);
     for path in zip.missing {
         println!("missing: {path}");
@@ -160,7 +162,9 @@ fn main() -> anyhow::Result<()> {
     }
     let case = Case::open(&PathBuf::from(&args[1]))?;
     let only = (args.len() > 2).then(|| &args[2..]);
-    engine::run(&case, &PathBuf::from(&args[0]), only, &|m| println!("{m}"))?;
+    for problem in engine::run(&case, &PathBuf::from(&args[0]), only, &|m| println!("{m}"))? {
+        println!("not done: {problem}");
+    }
     for (table, rows) in query::tables(&case)? {
         println!("{table}: {rows}");
     }

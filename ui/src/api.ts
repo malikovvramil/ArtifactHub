@@ -38,7 +38,8 @@ export type Program = { name: string; sources: [string, number][]; last_run: str
 
 export type FileInfo = { path: string; name: string; size: number; kind: "text" | "image" | "sqlite" | "registry" | "binary"; mime: string; md5_ok: boolean | null };
 export type FileText = { text: string; truncated: boolean };
-export type Rows = { columns: string[]; rows: (string | null)[][] };
+// error: reading stopped before the end; the rows given were read.
+export type Rows = { columns: string[]; rows: (string | null)[][]; error?: string };
 
 export type RegValue = { name: string; kind: string; data: string; note: string };
 export type RegKey = { path: string; last_written: string; subkeys: string[]; values: RegValue[]; dirty: boolean };
@@ -88,14 +89,19 @@ export const api = {
   profile: (kind: Kind, value: string) => invoke<Profile>("profile", { kind, value }),
   programs: () => invoke<Program[]>("programs"),
   defaultCaseFolder: () => invoke<string>("default_case_folder"),
-  openCase: (folder: string) => invoke<string>("open_case", { folder }),
+  // create: make a new case when the folder holds none (Scan and Analyse memory).
+  openCase: (folder: string, create = false) => invoke<string>("open_case", { folder, create }),
   scan: (evidence: string) => invoke<Found[]>("scan", { evidence }),
-  run: (evidence: string, tools: string[]) => invoke<void>("run", { evidence, tools }),
+  // Returns what failed or was skipped; empty when everything ran.
+  run: (evidence: string, tools: string[]) => invoke<string[]>("run", { evidence, tools }),
+  // Stops the running job; the case keeps what it had.
+  cancel: () => invoke<void>("cancel"),
   memoryPlugins: () => invoke<MemoryPlugin[]>("memory_plugins"),
   // Image and pagefile the open case was given; empty when it has none.
   caseMemory: () => invoke<[string, string]>("case_memory"),
+  // Returns the plugins that failed.
   memoryRun: (image: string, pagefile: string, plugins: string[], offline: boolean) =>
-    invoke<void>("memory_run", { image, pagefile, plugins, offline }),
+    invoke<string[]>("memory_run", { image, pagefile, plugins, offline }),
   // Returns the "case:..." paths of what came out; they are also added to the samples.
   memoryDump: (kind: DumpKind, value: string) =>
     invoke<string[]>("memory_dump", { kind, value, offline: localStorage.getItem("memoryOffline") === "true" }),

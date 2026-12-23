@@ -8,6 +8,7 @@ import { FileView } from "./FileView";
 import { Programs } from "./Programs";
 import { Samples } from "./Samples";
 import { forgetViews } from "./DataView";
+import { resetVt } from "./vt";
 import { Overview } from "./Overview";
 import { Search } from "./Search";
 import { Tables } from "./Tables";
@@ -135,7 +136,7 @@ export function App() {
       <div className="stack">
         <div className={tab === "Case" ? "pane" : "pane off"}>
           <CaseScreen
-            folder={folder} setFolder={(f) => { setFolder(f); setOpened(0); setPast([]); }}
+            folder={folder} setFolder={(f) => { if (opened) setEvidence(""); resetVt(); setFolder(f); setOpened(0); setPast([]); }}
             evidence={evidence} setEvidence={setEvidence}
             onError={setError} onOpened={loaded}
           />

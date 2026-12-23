@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type Filter, type Rule } from "./api";
 import { DataView } from "./DataView";
 import { label } from "./labels";
+import { SideList } from "./SideList";
 import { useVt } from "./vt";
 
 // Slack space, directory indexes and the empty 8.3 short-name twins of long names.
@@ -17,8 +18,8 @@ export function Tables({ fixed, open, initial, onError }: Props) {
   const [list, setList] = useState<[string, number][]>([]);
   const [name, setName] = useState(fixed ?? open ?? "");
   const [find, setFind] = useState("");
-  // The VirusTotal table appears with its first answer.
-  const asked = Math.min(useVt().done, 1);
+  // The VirusTotal table appears and grows with its answers.
+  const asked = useVt().done;
   const [tidy, setTidy] = useState(() => localStorage.getItem("tidyFiles") !== "false");
 
   useEffect(() => {
@@ -33,14 +34,14 @@ export function Tables({ fixed, open, initial, onError }: Props) {
   return (
     <section className="split">
       {!fixed && (
-        <nav className="list">
+        <SideList name="Tables">
           <input placeholder="Find a table" aria-label="Find a table" value={find} onChange={(e) => setFind(e.target.value)} />
           {visible.map(([t, n]) => (
             <button key={t} title={t} className={t === name ? "selected" : undefined} onClick={() => setName(t)}>
               <span>{label(t)}</span><span>{n.toLocaleString()}</span>
             </button>
           ))}
-        </nav>
+        </SideList>
       )}
       {name
         ? <DataView key={name} source={name} initial={name === (fixed ?? open) ? initial : undefined} onError={onError}

@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { api, listen, type DumpKind, type Sample, type Zipped } from "./api";
 import { OpenFile } from "./context";
+import { Busy } from "./Busy";
 
 const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
 
@@ -32,6 +33,7 @@ export function Samples({ active, onError }: { active: boolean; onError: (s: str
     setBusy(label);
     setNote("");
     setLog([]);
+    setZip(undefined);
     onError("");
     let stop: (() => void) | undefined;
     listen<string>("progress", (e) => setLog((l) => [...l.slice(-30), e.payload]))
@@ -79,7 +81,7 @@ export function Samples({ active, onError }: { active: boolean; onError: (s: str
           value={value} onChange={(e) => setValue(e.target.value)} />
         <button disabled={!!busy || !value.trim()}>Dump from memory</button>
       </form>
-      {busy && <p className="note" role="status">{busy}</p>}
+      {busy && <Busy label={busy} line={log[log.length - 1]} onCancel={() => api.cancel().catch((e) => onError(String(e)))} />}
       {note && <p className="note" role="status">{note}</p>}
       {zip && (
         <p className="note" role="status">
@@ -87,7 +89,7 @@ export function Samples({ active, onError }: { active: boolean; onError: (s: str
           {zip.missing.length > 0 && ` Not included, no longer readable: ${zip.missing.join(", ")}`}
         </p>
       )}
-      {log.length > 0 && busy && <pre className="log">{log.join("\n")}</pre>}
+      {log.length > 0 && <pre className="log">{[...log].reverse().join("\n")}</pre>}
       {list.length === 0 ? (
         <p className="note">Nothing yet. Right-click a file or a memory row in any table, or dump above.</p>
       ) : (
@@ -102,7 +104,7 @@ export function Samples({ active, onError }: { active: boolean; onError: (s: str
                 <td>{s.sha256}</td>
                 <td>
                   <button onClick={() => openFile(s.path)}>View</button>
-                  <button disabled={!!busy} onClick={() => api.sampleRemove(s.path).then(load, (e) => onError(String(e)))}>Remove</button>
+                  <button disabled={!!busy} onClick={() => api.sampleRemove(s.path).then(() => { setZip(undefined); load(); }, (e) => onError(String(e)))}>Remove</button>
                 </td>
               </tr>
             ))}

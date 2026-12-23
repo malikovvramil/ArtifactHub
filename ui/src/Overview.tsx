@@ -4,6 +4,7 @@ import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
 import { useTime } from "./time";
+import { SideList } from "./SideList";
 
 /** One ready-made answer: a table, the columns that matter and an optional filter. */
 type Card = {
@@ -297,7 +298,7 @@ export function Overview({ onOpen, onError }: { onOpen: (source: string, filter:
 
   return (
     <section className="split">
-      <nav className="list">
+      <SideList name="Questions">
         <label className="check who">
           User
           <select value={user} onChange={(e) => { setUser(e.target.value); setRow(undefined); }}>
@@ -308,7 +309,7 @@ export function Overview({ onOpen, onError }: { onOpen: (source: string, filter:
         {QUESTIONS.map((q, i) => (
           <button key={q.title} className={i === chosen ? "selected" : undefined} onClick={() => go(i)}>{q.title}</button>
         ))}
-      </nav>
+      </SideList>
       <div className="stack">
         {tables && QUESTIONS.map((question, i) => {
           if (!visited.has(i)) return null;

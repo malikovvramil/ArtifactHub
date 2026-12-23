@@ -3,7 +3,8 @@ import { useSyncExternalStore } from "react";
 import { api } from "./api";
 
 type State = { running: boolean; done: number; total: number; detected: string[]; unknown: number; error: string };
-let state: State = { running: false, done: 0, total: 0, detected: [], unknown: 0, error: "" };
+const NONE: State = { running: false, done: 0, total: 0, detected: [], unknown: 0, error: "" };
+let state = NONE;
 let run = 0;
 const listeners = new Set<() => void>();
 const set = (next: Partial<State>) => {
@@ -17,6 +18,12 @@ export const useVt = () =>
 export function stopVt() {
   run++;
   if (state.running) set({ running: false });
+}
+
+/** Another case: the answers on screen are not about it. */
+export function resetVt() {
+  run++;
+  set(NONE);
 }
 
 export async function startVt(files: [string, string][]) {

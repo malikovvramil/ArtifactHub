@@ -31,6 +31,16 @@ impl Case {
         Ok(Case { folder, db })
     }
 
+    /// Whether the folder already holds a case; `open` makes one where there is none.
+    pub fn exists(folder: &Path) -> bool {
+        folder.join("case.duckdb").is_file()
+    }
+
+    /// A second connection to the same case, for reading while a job writes through the first.
+    pub fn another(&self) -> Result<Case> {
+        Ok(Case { folder: self.folder.clone(), db: self.db.try_clone()? })
+    }
+
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         self.db.execute("INSERT OR REPLACE INTO info VALUES (?, ?)", params![key, value])?;
         Ok(())

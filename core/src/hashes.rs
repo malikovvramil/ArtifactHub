@@ -1,7 +1,7 @@
 //! Programs in the evidence: their hashes, whether Windows accepts their signature, and whether a
 //! hash set kept on this computer lists them. Nothing is sent anywhere.
 use crate::evidence::{Item, Source};
-use crate::{ingest, native, signature};
+use crate::{ingest, native, signature, stop};
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use sha1::{Digest, Sha1};
@@ -28,6 +28,7 @@ pub fn check(source: &Source, items: &[&Item], sets: &Path, out: &Path) -> Resul
     let mut hashes = HashSet::new();
     let mut too_large = 0;
     for (number, item) in items.iter().enumerate() {
+        stop::check()?;
         if item.size == 0 || item.path.ends_with(".FileSlack") {
             continue;
         }

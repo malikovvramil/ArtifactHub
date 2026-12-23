@@ -388,8 +388,9 @@ impl Disk {
             bail!("{why}");
         }
         let volume = &self.volumes[file.volume];
-        let lock = || self.image.lock().map_err(|_| anyhow!("an earlier read crashed"));
-        let mut image = lock()?;
+        // A read that panicked must not stop every later one; each read seeks for itself.
+        let lock = || self.image.lock().unwrap_or_else(|e| e.into_inner());
+        let mut image = lock();
         let mut part = Part { image: &mut image, start: volume.start, len: volume.len, at: 0 };
         let record = volume.ntfs.file(&mut part, file.record)?;
         let item = record.data(&mut part, &file.stream).context("the file has no such data stream")??;
@@ -398,7 +399,7 @@ impl Disk {
         let mut block = vec![0u8; 1 << 20];
         loop {
             let done = {
-                let mut image = lock()?;
+                let mut image = lock();
                 let mut part = Part { image: &mut image, start: volume.start, len: volume.len, at: 0 };
                 value.read(&mut part, &mut block)?
             };

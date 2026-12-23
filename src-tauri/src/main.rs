@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use artifacthub_core::anyhow::{self, bail, Context as _};
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, memory, mhr, query, samples, toolmgr, virustotal, web};
+use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, ingest, memory, mhr, query, samples, stop, toolmgr, virustotal, web};
 use serde::Serialize;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::{AppHandle, Emitter, State};
 
 const GUI_TOOLS: [&str; 7] = [
@@ -14,27 +17,120 @@ const GUI_TOOLS: [&str; 7] = [
 ];
 
 #[derive(Default, Clone)]
-struct App(Arc<Mutex<Option<Case>>>, Arc<Mutex<Viewer>>);
+struct App {
+    /// The open case as jobs use it; a job holds it for as long as it runs.
+    case: Arc<Mutex<Option<Case>>>,
+    /// A second connection to the same case for everything else, so screens work during a job.
+    reader: Arc<Mutex<Option<Case>>>,
+    viewer: Arc<Mutex<Viewer>>,
+    /// Set while a job runs or a case is being opened: one at a time.
+    busy: Arc<AtomicBool>,
+    /// The running job's "Cancel".
+    cancel: stop::Flag,
+}
 
 type Answer<T> = Result<T, String>;
 
-/// Run work on a background thread with the open case.
+/// A panic elsewhere must not make every later command fail.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks the app as busy for as long as it lives.
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl App {
+    fn start(&self) -> Answer<Running> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("a job is still running: wait for it to end, or cancel it".into());
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        Ok(Running(self.busy.clone()))
+    }
+}
+
+/// Work on evidence files must not take the app down: a panic becomes an error message.
+fn guarded<T>(work: impl FnOnce() -> anyhow::Result<T>) -> Answer<T> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(result) => result.map_err(|e| format!("{e:#}")),
+        Err(panic) => {
+            let why = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+            Err(format!("this stopped on unexpected data: {}", why.unwrap_or("no reason given")))
+        }
+    }
+}
+
+/// Run work on a background thread.
+async fn background<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Answer<T> {
+    tauri::async_runtime::spawn_blocking(move || guarded(work)).await.map_err(|e| e.to_string())?
+}
+
+/// Quick work on the open case, over the reading connection.
 async fn with_case<T: Send + 'static>(
     app: State<'_, App>,
-    work: impl FnOnce(&Case) -> anyhow_like::Result<T> + Send + 'static,
+    work: impl FnOnce(&Case) -> anyhow::Result<T> + Send + 'static,
 ) -> Answer<T> {
-    let shared = app.0.clone();
+    let reader = app.reader.clone();
+    background(move || {
+        let guard = lock(&reader);
+        work(guard.as_ref().context("open a case first")?)
+    })
+    .await
+}
+
+/// Work that can take long, on a connection of its own, so other reads do not wait for it.
+async fn with_own_case<T: Send + 'static>(
+    app: State<'_, App>,
+    work: impl FnOnce(&Case, &Mutex<Viewer>) -> anyhow::Result<T> + Send + 'static,
+) -> Answer<T> {
+    let (reader, viewer) = (app.reader.clone(), app.viewer.clone());
+    background(move || {
+        let case = lock(&reader).as_ref().context("open a case first")?.another()?;
+        work(&case, &viewer)
+    })
+    .await
+}
+
+/// Long work on the open case. Only one runs at a time, and "Cancel" stops it.
+async fn job<T: Send + 'static>(
+    app: State<'_, App>,
+    work: impl FnOnce(&Case, &Mutex<Viewer>) -> anyhow::Result<T> + Send + 'static,
+) -> Answer<T> {
+    let running = app.start()?;
+    let app = app.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = shared.lock().map_err(|_| "a previous task crashed; restart the app".to_string())?;
+        let _running = running;
+        let guard = lock(&app.case);
         let case = guard.as_ref().ok_or("open a case first")?;
-        work(case).map_err(|e| e.to_string())
+        stop::follow(app.cancel.clone());
+        let result = guarded(|| work(case, &app.viewer));
+        // The thread is used again for other work.
+        stop::follow(Default::default());
+        match &result {
+            // The new timeline is complete.
+            Ok(_) => *lock(&ingest::REBUILDING) = false,
+            // An error or a panic can leave a transaction open.
+            Err(_) => drop(case.db.execute_batch("ROLLBACK")),
+        }
+        result
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-mod anyhow_like {
-    pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Tags and the report go by the timeline, which must not be changing under them.
+fn steady_timeline() -> anyhow::Result<MutexGuard<'static, bool>> {
+    let rebuilding = lock(&ingest::REBUILDING);
+    if *rebuilding {
+        bail!("the timeline is being rebuilt: wait for the job to end, or press Open on the Case screen if it failed");
+    }
+    Ok(rebuilding)
 }
 
 #[tauri::command]
@@ -42,20 +138,42 @@ fn default_case_folder() -> String {
     toolmgr::home().join("cases").join("NewCase").to_string_lossy().into_owned()
 }
 
+/// `create`: make a case when the folder holds none; Open does not, so a mistyped path is told.
 #[tauri::command]
-async fn open_case(app: State<'_, App>, folder: String) -> Answer<String> {
-    let (shared, viewer) = (app.0.clone(), app.1.clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = shared.lock().map_err(|_| "restart the app".to_string())?;
-        *guard = None;
-        *viewer.lock().map_err(|_| "restart the app".to_string())? = Viewer::default();
-        let case = Case::open(&PathBuf::from(folder)).map_err(|e| e.to_string())?;
+async fn open_case(app: State<'_, App>, folder: String, create: bool) -> Answer<String> {
+    let running = app.start()?;
+    let app = app.inner().clone();
+    background(move || {
+        let _running = running;
+        let folder = PathBuf::from(folder);
+        if !create && !Case::exists(&folder) {
+            bail!("there is no case in {}: Scan or Analyse memory makes one", folder.display());
+        }
+        let wanted = std::path::absolute(&folder)?;
+        // The case already open is kept, as something may still be reading it; unless its
+        // connection no longer works.
+        if !lock(&app.case).as_ref().is_some_and(|c| c.folder == wanted && c.db.execute_batch("SELECT 1").is_ok()) {
+            // The old one is closed first: a database file is not opened twice.
+            *lock(&app.reader) = None;
+            *lock(&app.case) = None;
+            let case = Case::open(&folder)?;
+            *lock(&app.reader) = Some(case.another()?);
+            *lock(&app.case) = Some(case);
+        }
+        *lock(&app.viewer) = Viewer::default();
+        *lock(&ingest::REBUILDING) = false;
+        let guard = lock(&app.reader);
+        let case = guard.as_ref().context("open a case first")?;
         let evidence = case.db.query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get::<_, String>(0));
-        *guard = Some(case);
         Ok(evidence.unwrap_or_default())
     })
     .await
-    .map_err(|e| e.to_string())?
+}
+
+/// Ask the running job to stop.
+#[tauri::command]
+fn cancel(app: State<'_, App>) {
+    app.cancel.store(true, Ordering::SeqCst);
 }
 
 #[derive(Serialize)]
@@ -68,7 +186,7 @@ struct Found {
 
 #[tauri::command]
 async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answer<Vec<Found>> {
-    with_case(app, move |case| {
+    job(app, move |case, _| {
         let report = |m: &str| drop(handle.emit("progress", m));
         let (_, items) = engine::scan(case, &PathBuf::from(evidence), &report)?;
         Ok(engine::inventory(&items)?
@@ -79,22 +197,22 @@ async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answe
     .await
 }
 
+/// Returns what failed or was skipped.
 #[tauri::command]
-async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Vec<String>) -> Answer<()> {
-    // A new run may read different evidence; forget the old listing and copies.
-    let viewer = app.1.clone();
-    with_case(app, move |case| {
-        *viewer.lock().map_err(|_| "restart the app")? = Viewer::default();
+async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Vec<String>) -> Answer<Vec<String>> {
+    job(app, move |case, viewer| {
         let report = |m: &str| drop(handle.emit("progress", m));
-        engine::run(case, &PathBuf::from(evidence), Some(&tools), &report)?;
-        Ok(())
+        let failed = engine::run(case, &PathBuf::from(evidence), Some(&tools), &report);
+        // A new run may read different evidence; forget the old listing and copies.
+        *lock(viewer) = Viewer::default();
+        failed
     })
     .await
 }
 
 #[tauri::command]
 fn memory_plugins() -> Answer<Vec<memory::Plugin>> {
-    memory::plugins().map_err(|e| e.to_string())
+    memory::plugins().map_err(|e| format!("{e:#}"))
 }
 
 /// The memory image and pagefile of the open case; empty when there are none.
@@ -107,14 +225,14 @@ async fn case_memory(app: State<'_, App>) -> Answer<(String, String)> {
     .await
 }
 
+/// Returns the plugins that failed.
 #[tauri::command]
-async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagefile: String, plugins: Vec<String>, offline: bool) -> Answer<()> {
-    with_case(app, move |case| {
+async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagefile: String, plugins: Vec<String>, offline: bool) -> Answer<Vec<String>> {
+    job(app, move |case, _| {
         let report = |m: &str| drop(handle.emit("progress", m));
         let (image, pagefile) = (PathBuf::from(image), (!pagefile.is_empty()).then(|| PathBuf::from(pagefile)));
         let options = memory::Options { image: &image, pagefile: pagefile.as_deref(), offline };
-        memory::run(case, &options, &plugins, &report)?;
-        Ok(())
+        memory::run(case, &options, &plugins, &report)
     })
     .await
 }
@@ -122,12 +240,10 @@ async fn memory_run(app: State<'_, App>, handle: AppHandle, image: String, pagef
 /// Dump from the memory image and set what came out aside as samples.
 #[tauri::command]
 async fn memory_dump(app: State<'_, App>, kind: String, value: String, offline: bool) -> Answer<Vec<String>> {
-    let viewer = app.1.clone();
-    with_case(app, move |case| {
+    job(app, move |case, viewer| {
         let made = memory::dump(case, &kind, &value, offline)?;
-        let mut viewer = viewer.lock().map_err(|_| "restart the app")?;
         for file in &made {
-            samples::add(case, &mut viewer, file, &format!("memory {kind} {value}"))?;
+            samples::add(case, viewer, file, &format!("memory {kind} {value}"))?;
         }
         Ok(made)
     })
@@ -136,38 +252,35 @@ async fn memory_dump(app: State<'_, App>, kind: String, value: String, offline: 
 
 #[tauri::command]
 async fn samples_list(app: State<'_, App>) -> Answer<Vec<samples::Sample>> {
-    with_case(app, |case| Ok(samples::list(case)?)).await
+    with_case(app, samples::list).await
 }
 
 #[tauri::command]
 async fn sample_add(app: State<'_, App>, path: String) -> Answer<()> {
-    let viewer = app.1.clone();
-    with_case(app, move |case| {
+    with_own_case(app, move |case, viewer| {
         let origin = if path.starts_with("case:") { "file made by the case" } else { "disk file" };
-        Ok(samples::add(case, &mut *viewer.lock().map_err(|_| "restart the app")?, &path, origin)?)
+        samples::add(case, viewer, &path, origin)
     })
     .await
 }
 
 #[tauri::command]
 async fn sample_remove(app: State<'_, App>, path: String) -> Answer<()> {
-    with_case(app, move |case| Ok(samples::remove(case, &path)?)).await
+    with_case(app, move |case| samples::remove(case, &path)).await
 }
 
 #[tauri::command]
 async fn samples_collect(app: State<'_, App>, handle: AppHandle, offline: bool) -> Answer<usize> {
-    let viewer = app.1.clone();
-    with_case(app, move |case| {
+    job(app, move |case, viewer| {
         let report = |m: &str| drop(handle.emit("progress", m));
-        Ok(samples::collect(case, &mut *viewer.lock().map_err(|_| "restart the app")?, offline, &report)?)
+        samples::collect(case, viewer, offline, &report)
     })
     .await
 }
 
 #[tauri::command]
 async fn samples_export(app: State<'_, App>) -> Answer<samples::Zipped> {
-    let viewer = app.1.clone();
-    with_case(app, move |case| Ok(samples::export(case, &mut *viewer.lock().map_err(|_| "restart the app")?)?)).await
+    job(app, samples::export).await
 }
 
 /// Show the folder the ZIPs are written to.
@@ -189,34 +302,32 @@ fn vt_has_key() -> bool {
 
 #[tauri::command]
 fn vt_set_key(key: String) -> Answer<()> {
-    web::save_key(virustotal::KEY, &key).map_err(|e| e.to_string())
+    web::save_key(virustotal::KEY, &key).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 fn vt_forget_key() -> Answer<()> {
-    web::forget_key(virustotal::KEY).map_err(|e| e.to_string())
+    web::forget_key(virustotal::KEY).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 async fn vt_pending(app: State<'_, App>) -> Answer<Vec<(String, String)>> {
-    with_case(app, |case| Ok(virustotal::pending(case)?)).await
+    with_case(app, virustotal::pending).await
 }
 
 #[tauri::command]
 async fn vt_check(app: State<'_, App>, sha256: String) -> Answer<virustotal::Report> {
     // The wait for the request limit happens without holding the case, so the app stays usable.
     let asked = sha256.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || virustotal::lookup(&asked).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())??;
+    let report = background(move || virustotal::lookup(&asked)).await?;
     let kept = report.clone();
-    with_case(app, move |case| Ok(virustotal::record(case, &sha256, &kept)?)).await?;
+    with_case(app, move |case| virustotal::record(case, &sha256, &kept)).await?;
     Ok(report)
 }
 
 #[tauri::command]
 async fn vt_file(app: State<'_, App>, path: String) -> Answer<(String, virustotal::Report)> {
-    let sha256 = with_file(app.clone(), path, |_, file| Ok(web::sha256(&file.local)?)).await?;
+    let sha256 = with_file(app.clone(), path, |_, file| web::sha256(&file.local)).await?;
     let report = vt_check(app, sha256.clone()).await?;
     Ok((sha256, report))
 }
@@ -228,42 +339,40 @@ fn mb_has_key() -> bool {
 
 #[tauri::command]
 fn mb_set_key(key: String) -> Answer<()> {
-    web::save_key(bazaar::KEY, &key).map_err(|e| e.to_string())
+    web::save_key(bazaar::KEY, &key).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 fn mb_forget_key() -> Answer<()> {
-    web::forget_key(bazaar::KEY).map_err(|e| e.to_string())
+    web::forget_key(bazaar::KEY).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 async fn mb_file(app: State<'_, App>, path: String) -> Answer<(String, bazaar::Report)> {
-    let sha256 = with_file(app, path, |_, file| Ok(web::sha256(&file.local)?)).await?;
+    let sha256 = with_file(app, path, |_, file| web::sha256(&file.local)).await?;
     let asked = sha256.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || bazaar::lookup(&asked).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())??;
+    let report = background(move || bazaar::lookup(&asked)).await?;
     Ok((sha256, report))
 }
 
 #[tauri::command]
 async fn mhr_file(app: State<'_, App>, path: String) -> Answer<(String, Option<mhr::Seen>)> {
-    with_file(app, path, |_, file| Ok(mhr::file(&file.local)?)).await
+    with_file(app, path, |_, file| mhr::file(&file.local)).await
 }
 
 #[tauri::command]
 async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
-    with_case(app, move |case| Ok(query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 5000))?)).await
+    with_case(app, move |case| query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 5000))).await
 }
 
 #[tauri::command]
 async fn facets(app: State<'_, App>, name: String, column: String, filter: query::Filter) -> Answer<Vec<(String, i64)>> {
-    with_case(app, move |case| Ok(query::facets(case, &name, &column, &filter)?)).await
+    with_case(app, move |case| query::facets(case, &name, &column, &filter)).await
 }
 
 #[tauri::command]
 async fn search(app: State<'_, App>, filter: query::Filter) -> Answer<Vec<(String, i64)>> {
-    with_case(app, move |case| Ok(query::search(case, &filter)?)).await
+    with_case(app, move |case| query::search(case, &filter)).await
 }
 
 #[tauri::command]
@@ -277,43 +386,51 @@ async fn export(app: State<'_, App>, name: String, filter: query::Filter) -> Ans
 
 #[tauri::command]
 async fn profile(app: State<'_, App>, kind: String, value: String) -> Answer<correlate::Profile> {
-    with_case(app, move |case| Ok(correlate::profile(case, &kind, &value)?)).await
+    with_case(app, move |case| correlate::profile(case, &kind, &value)).await
 }
 
 #[tauri::command]
 async fn programs(app: State<'_, App>) -> Answer<Vec<correlate::Program>> {
-    with_case(app, |case| Ok(correlate::programs(case)?)).await
+    with_case(app, correlate::programs).await
 }
 
 #[tauri::command]
 async fn raw_row(app: State<'_, App>, event: i64) -> Answer<Vec<(String, Option<String>)>> {
-    with_case(app, move |case| Ok(query::raw_row(case, event)?)).await
+    with_case(app, move |case| query::raw_row(case, event)).await
 }
 
 #[tauri::command]
 async fn set_tag(app: State<'_, App>, event: i64, tag: String, note: String) -> Answer<()> {
-    with_case(app, move |case| Ok(query::set_tag(case, event, &tag, &note)?)).await
+    with_case(app, move |case| {
+        let _steady = steady_timeline()?;
+        query::set_tag(case, event, &tag, &note)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn tables(app: State<'_, App>) -> Answer<Vec<(String, i64)>> {
-    with_case(app, |case| Ok(query::tables(case)?)).await
+    with_case(app, query::tables).await
 }
 
 #[tauri::command]
 async fn report(app: State<'_, App>) -> Answer<String> {
-    with_case(app, |case| Ok(query::report(case)?.to_string_lossy().into_owned())).await
+    with_case(app, |case| {
+        let _steady = steady_timeline()?;
+        Ok(query::report(case)?.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 /// Run work with the open case on one file of its evidence.
 async fn with_file<T: Send + 'static>(
     app: State<'_, App>,
     path: String,
-    work: impl FnOnce(&Case, &files::Opened) -> anyhow_like::Result<T> + Send + 'static,
+    work: impl FnOnce(&Case, &files::Opened) -> anyhow::Result<T> + Send + 'static,
 ) -> Answer<T> {
-    let viewer = app.1.clone();
-    with_case(app, move |case| {
-        let file = viewer.lock().map_err(|_| "restart the app")?.open(case, &path)?;
+    with_own_case(app, move |case, viewer| {
+        // The viewer is let go before the work, which may take a while.
+        let file = lock(viewer).open(case, &path)?;
         work(case, &file)
     })
     .await
@@ -321,7 +438,7 @@ async fn with_file<T: Send + 'static>(
 
 #[tauri::command]
 async fn file_info(app: State<'_, App>, path: String) -> Answer<files::Info> {
-    with_file(app, path, |_, file| Ok(files::info(file)?)).await
+    with_file(app, path, |_, file| files::info(file)).await
 }
 
 /// Sent as raw bytes, which the screen receives as an ArrayBuffer.
@@ -332,22 +449,22 @@ async fn file_bytes(app: State<'_, App>, path: String, offset: u64, length: u64)
 
 #[tauri::command]
 async fn file_text(app: State<'_, App>, path: String) -> Answer<files::Text> {
-    with_file(app, path, |_, file| Ok(files::text(&file.local)?)).await
+    with_file(app, path, |_, file| files::text(&file.local)).await
 }
 
 #[tauri::command]
 async fn sqlite_tables(app: State<'_, App>, path: String) -> Answer<Vec<(String, i64)>> {
-    with_file(app, path, |_, file| Ok(files::sqlite_tables(&file.local)?)).await
+    with_file(app, path, |_, file| files::sqlite_tables(&file.local)).await
 }
 
 #[tauri::command]
 async fn sqlite_rows(app: State<'_, App>, path: String, table: String, offset: i64, limit: i64) -> Answer<files::Rows> {
-    with_file(app, path, move |_, file| Ok(files::sqlite_rows(&file.local, &table, offset, limit)?)).await
+    with_file(app, path, move |_, file| files::sqlite_rows(&file.local, &table, offset, limit)).await
 }
 
 #[tauri::command]
 async fn registry_key(app: State<'_, App>, path: String, key: String) -> Answer<hive::Key> {
-    with_file(app, path, move |_, file| Ok(hive::Hive::open(&file.local)?.key(&key)?)).await
+    with_file(app, path, move |_, file| hive::Hive::open(&file.local)?.key(&key)).await
 }
 
 #[tauri::command]
@@ -357,38 +474,38 @@ async fn registry_find(app: State<'_, App>, path: String, words: String) -> Answ
 
 #[tauri::command]
 async fn file_document(app: State<'_, App>, path: String) -> Answer<Option<String>> {
-    with_file(app, path, |_, file| Ok(docs::document_text(&file.local)?)).await
+    with_file(app, path, |_, file| docs::document_text(&file.local)).await
 }
 
 #[tauri::command]
 async fn file_details(app: State<'_, App>, path: String) -> Answer<Vec<(String, String)>> {
-    with_file(app, path, |_, file| Ok(docs::metadata(&file.local)?)).await
+    with_file(app, path, |_, file| docs::metadata(&file.local)).await
 }
 
 #[tauri::command]
 async fn file_strings(app: State<'_, App>, path: String) -> Answer<files::Text> {
-    with_file(app, path, |_, file| Ok(docs::strings(&file.local)?)).await
+    with_file(app, path, |_, file| docs::strings(&file.local)).await
 }
 
 #[tauri::command]
 async fn archive_list(app: State<'_, App>, path: String) -> Answer<archive::Listing> {
-    with_file(app, path, |_, file| Ok(archive::list(&file.local)?)).await
+    with_file(app, path, |_, file| archive::list(&file.local)).await
 }
 
 /// Takes one entry out and returns the "case:" path the viewer opens it by.
 #[tauri::command]
 async fn archive_open(app: State<'_, App>, path: String, index: usize) -> Answer<String> {
-    with_file(app, path.clone(), move |case, file| Ok(files::archive_entry(case, &path, file, index)?)).await
+    with_file(app, path.clone(), move |case, file| files::archive_entry(case, &path, file, index)).await
 }
 
 #[tauri::command]
 async fn file_inspect(app: State<'_, App>, path: String) -> Answer<Vec<hidden::Finding>> {
-    with_file(app, path.clone(), move |_, file| Ok(files::inspect(&path, file)?)).await
+    with_file(app, path.clone(), move |_, file| files::inspect(&path, file)).await
 }
 
 #[tauri::command]
 async fn file_carve(app: State<'_, App>, path: String, offset: u64) -> Answer<String> {
-    with_file(app, path.clone(), move |case, file| Ok(files::carve(case, &path, file, offset)?)).await
+    with_file(app, path.clone(), move |case, file| files::carve(case, &path, file, offset)).await
 }
 
 #[tauri::command]
@@ -397,26 +514,29 @@ async fn save_copy(app: State<'_, App>, path: String) -> Answer<String> {
 }
 
 #[tauri::command]
-fn gui_tools() -> Vec<String> {
-    let names: Vec<String> = GUI_TOOLS.map(String::from).to_vec();
-    let mut found: Vec<String> = toolmgr::find(&names).into_keys().collect();
-    found.sort();
-    found
+async fn gui_tools() -> Answer<Vec<String>> {
+    // It walks large folders, so not on the thread that draws the window.
+    background(|| {
+        let names: Vec<String> = GUI_TOOLS.map(String::from).to_vec();
+        let mut found: Vec<String> = toolmgr::find(&names).into_keys().collect();
+        found.sort();
+        Ok(found)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn open_tool(name: String) -> Answer<()> {
-    tauri::async_runtime::spawn_blocking(move || {
+    background(move || {
         if !GUI_TOOLS.contains(&name.as_str()) {
-            return Err("unknown tool".to_string());
+            bail!("unknown tool");
         }
-        let status = toolmgr::resolve(std::slice::from_ref(&name)).map_err(|e| e.to_string())?;
-        let tool = status.get(&name).filter(|s| s.signed).ok_or("not found or signature check failed")?;
-        Command::new(&tool.path).spawn().map_err(|e| e.to_string())?;
+        let status = toolmgr::resolve(std::slice::from_ref(&name))?;
+        let tool = status.get(&name).filter(|s| s.signed).context("not found or signature check failed")?;
+        Command::new(&tool.path).spawn()?;
         Ok(())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 fn main() {
@@ -424,7 +544,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            default_case_folder, open_case, scan, run, memory_plugins, case_memory, memory_run, memory_dump, samples_list, sample_add, sample_remove,
+            default_case_folder, open_case, cancel, scan, run, memory_plugins, case_memory, memory_run, memory_dump, samples_list, sample_add, sample_remove,
             samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, set_tag,
             tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,

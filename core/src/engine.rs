@@ -2,7 +2,7 @@
 use crate::case::{check_location, Case};
 use crate::defs::{load_all, Tool};
 use crate::evidence::{safe_relpath, Item, Source};
-use crate::{bazaar, content, hashes, hidden, ingest, mhr, native, online, toolmgr};
+use crate::{bazaar, content, hashes, hidden, ingest, mhr, native, online, process, stop, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
@@ -13,9 +13,10 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-const TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(3600);
 
-pub type Progress<'a> = &'a dyn Fn(&str);
+/// Built-in passes report from their own threads, so it has to be shareable.
+pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);
 
 fn patterns(list: &[String]) -> Result<Vec<Regex>> {
     list.iter().map(|p| Ok(RegexBuilder::new(p).case_insensitive(true).build()?)).collect()
@@ -25,7 +26,7 @@ fn matches(list: &[Regex], path: &str) -> bool {
     list.iter().any(|r| r.is_match(path))
 }
 
-/// Read the evidence file list into the case.
+/// Read the evidence file list. The case is left as it is: `run` records what it reads.
 pub fn scan(case: &Case, evidence: &Path, progress: Progress) -> Result<(Source, Vec<Item>)> {
     check_location(&case.folder, evidence)?;
     progress("Reading evidence file list");
@@ -35,18 +36,24 @@ pub fn scan(case: &Case, evidence: &Path, progress: Progress) -> Result<(Source,
         disk.notes.iter().for_each(|note| progress(&format!("Disk image: {note}")));
     }
     let items = source.items();
+    stop::check()?;
+    progress(&format!("{} files listed", items.len()));
+    Ok((source, items))
+}
+
+/// Make this evidence the case's own, with its file list.
+fn record_evidence(case: &Case, evidence: &Path, items: &[Item]) -> Result<()> {
     case.set("evidence", &evidence.to_string_lossy())?;
     case.db.execute("DELETE FROM files", [])?;
     let mut appender = case.db.appender("files")?;
-    for i in &items {
+    for i in items {
         let name = i.path.rsplit('/').next().unwrap_or("");
         appender.append_row(params![
             i.path, name, i.size as i64, i.created, i.modified, i.accessed, i.record, i.md5, i.sha1
         ])?;
     }
     appender.flush()?;
-    progress(&format!("{} files listed", items.len()));
-    Ok((source, items))
+    Ok(())
 }
 
 pub fn inventory(items: &[Item]) -> Result<Vec<(Tool, usize)>> {
@@ -75,13 +82,17 @@ pub(crate) fn parallel<J: Send, R: Send>(
 ) -> Result<()> {
     let queue = Mutex::new(jobs.into_iter());
     let (send, receive) = mpsc::channel();
+    let flag = stop::flag();
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            let (send, queue, work) = (send.clone(), &queue, &work);
-            scope.spawn(move || loop {
-                let Some(job) = queue.lock().expect("queue lock").next() else { break };
-                if send.send(work(job)).is_err() {
-                    break;
+            let (send, queue, work, flag) = (send.clone(), &queue, &work, flag.clone());
+            scope.spawn(move || {
+                stop::follow(flag);
+                loop {
+                    let Some(job) = queue.lock().expect("queue lock").next() else { break };
+                    if send.send(work(job)).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -124,7 +135,11 @@ fn reads_evidence(mode: &str) -> bool {
     matches!(mode, "content" | "hidden" | "hashes" | "hashes_online" | "hashes_mhr" | "hashes_bazaar")
 }
 
-pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<()> {
+/// Parse the evidence with the chosen tools. Returns what failed or was skipped.
+///
+/// The case keeps its previous results until every tool has run: a cancelled or failed run
+/// changes nothing in it.
+pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<Vec<String>> {
     let total = Instant::now();
     let tools: Vec<Tool> = load_all()?
         .into_iter()
@@ -133,21 +148,12 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     let (source, items) = scan(case, evidence, progress)?;
     let names: Vec<String> = tools.iter().filter(|t| !built_in(t)).map(|t| t.exe.clone()).collect();
     progress("Checking tool signatures");
-    let status = toolmgr::resolve(&names)?;
-    std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
-    // What a memory run made stays: its jobs and tables start with "mem_".
-    case.db.execute_batch(
-        "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_');
-         DELETE FROM outputs WHERE job_id NOT IN (SELECT id FROM jobs);
-         DELETE FROM extracted;",
-    )?;
-    for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_")) {
-        case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(table)))?;
-    }
+    let status = if names.is_empty() { Default::default() } else { toolmgr::resolve(&names)? };
 
     let mut copies: Vec<(&Item, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
     let mut launches = Vec::new();
+    let mut missing: Vec<(&Tool, &str)> = Vec::new();
     for tool in &tools {
         let select = patterns(&tool.select)?;
         let wanted = patterns(&[tool.select.clone(), tool.also.clone()].concat())?;
@@ -159,7 +165,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
         let info = status.get(&tool.exe).filter(|s| s.signed);
         if info.is_none() && !built_in(tool) {
             let why = if status.contains_key(&tool.exe) { "signature check failed" } else { "not found" };
-            record(case, tool, "", "", why, None, &utc_now(case)?, "")?;
+            missing.push((tool, why));
             progress(&format!("{}: {why}, skipped", tool.name));
             continue;
         }
@@ -199,14 +205,20 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     }
 
     let step = Instant::now();
-    progress(&format!("Extracting {} artifacts", copies.len()));
+    let total_copies = copies.len();
+    progress(&format!("Extracting {total_copies} artifacts"));
     // Failures (quarantine by antivirus, corrupt chunk) are recorded, not fatal.
-    let mut rows = case.db.appender("extracted")?;
+    let mut rows = Vec::new();
+    let mut not_extracted = 0;
+    let mut said = Instant::now();
     parallel(
         copies,
         workers(8),
         |(item, dest)| {
-            let result = source.extract(item, &dest);
+            let result = stop::check().and_then(|()| {
+                catch_unwind(AssertUnwindSafe(|| source.extract(item, &dest)))
+                    .unwrap_or_else(|_| Err(anyhow!("reading this file stopped on unexpected data")))
+            });
             (item.path.clone(), dest, result)
         },
         |(path, mut dest, result)| {
@@ -215,14 +227,21 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
                     dest = x.path;
                     (Some(x.sha256), x.md5_ok, None)
                 }
-                Err(e) => (None, None, Some(e.to_string())),
+                Err(e) => {
+                    not_extracted += 1;
+                    (None, None, Some(e.to_string()))
+                }
             };
-            rows.append_row(params![path, dest.to_string_lossy(), sha, md5_ok, error])?;
+            rows.push((path, dest.to_string_lossy().into_owned(), sha, md5_ok, error));
+            // Now and then: often enough to show it moves, not once a file.
+            if rows.len() == total_copies || said.elapsed() >= Duration::from_secs(2) {
+                progress(&format!("Extracting: {} of {total_copies}", rows.len()));
+                said = Instant::now();
+            }
             Ok(())
         },
     )?;
-    rows.flush()?;
-    drop(rows);
+    stop::check()?;
     progress(&format!("Extracted in {:.1} s", step.elapsed().as_secs_f32()));
 
     // The slow ones start first so they do not end up running alone at the end.
@@ -239,7 +258,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             "hashes" => check_hashes(case_folder_of(&launch), launch, &source, &items),
             "hashes_online" => ask_online(case_folder_of(&launch), launch, &source, &items),
             "hashes_mhr" => ask_mhr(case_folder_of(&launch), launch, &source, &items),
-            "hashes_bazaar" => ask_bazaar(case_folder_of(&launch), launch, &source, &items),
+            "hashes_bazaar" => ask_bazaar(case_folder_of(&launch), launch, &source, &items, progress),
             "native" => run_parser(case_folder_of(&launch), launch),
             _ => run_tool(case_folder_of(&launch), launch),
         },
@@ -252,13 +271,41 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             Ok(())
         },
     )?;
+    stop::check()?;
     progress(&format!("Tools ran in {:.1} s", step.elapsed().as_secs_f32()));
 
+    // Nothing in the case's database has changed so far. From here the new results replace the old.
     let step = Instant::now();
     progress("Loading results");
+    ingest::clear_events(case)?;
+    record_evidence(case, evidence, &items)?;
+    std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
+    // What a memory run made stays: its jobs and tables start with "mem_".
+    case.db.execute_batch(
+        "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_');
+         DELETE FROM outputs WHERE job_id NOT IN (SELECT id FROM jobs);
+         DELETE FROM extracted;",
+    )?;
+    for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_")) {
+        case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(table)))?;
+    }
+    let mut appender = case.db.appender("extracted")?;
+    for (path, local, sha, md5_ok, error) in rows {
+        appender.append_row(params![path, local, sha, md5_ok, error])?;
+    }
+    appender.flush()?;
+    drop(appender);
+    let mut failed = Vec::new();
+    for (tool, why) in missing {
+        record(case, tool, "", "", why, None, &utc_now(case)?, "")?;
+        failed.push(format!("{}: {why}, skipped", tool.name));
+    }
+    if not_extracted > 0 {
+        failed.push(format!("{not_extracted} of {total_copies} artifacts could not be extracted"));
+    }
     finished.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
     for result in finished {
-        store(case, result, progress)?;
+        store(case, result, progress, &mut failed)?;
     }
     progress(&format!("Loaded in {:.1} s", step.elapsed().as_secs_f32()));
     let step = Instant::now();
@@ -272,7 +319,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     crate::links::build(case)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
-    Ok(())
+    Ok(failed)
 }
 
 fn listed(pattern: &str, csv: &Path) -> bool {
@@ -343,6 +390,7 @@ fn in_process<'a>(case_folder: PathBuf, launch: Launch<'a>, what: String, work: 
     let started = utc_text(SystemTime::now());
     let clock = Instant::now();
     let outcome = (|| {
+        stop::check()?;
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
@@ -441,11 +489,11 @@ fn ask_mhr<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items:
     })
 }
 
-fn ask_bazaar<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+fn ask_bazaar<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item], progress: Progress) -> Finished<'a> {
     in_process(case_folder, launch, "online hash lookup at mb-api.abuse.ch".to_string(), |launch, out| {
         let select = patterns(&launch.tool.select)?;
         let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
-        let done = bazaar::check(source, &chosen, out)?;
+        let done = bazaar::check(source, &chosen, out, progress)?;
         let mut said = format!("{} programs, {} hashes sent, {} listed by MalwareBazaar", done.files, done.hashes, done.listed);
         if done.unanswered > 0 {
             said.push_str(&format!("\n{} hashes got no answer: {}", done.unanswered, done.problem.unwrap_or_default()));
@@ -455,41 +503,37 @@ fn ask_bazaar<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, ite
 }
 
 fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
+    stop::check()?;
     if out.exists() {
         std::fs::remove_dir_all(out)?;
     }
     std::fs::create_dir_all(out)?;
     let handle = std::fs::File::create(out.join("tool.log"))?;
-    let mut child = toolmgr::hidden(Command::new(exe).args(args))
+    let child = toolmgr::hidden(Command::new(exe).args(args))
         .current_dir(out)
         .stdin(Stdio::null())
         .stdout(handle.try_clone()?)
         .stderr(handle)
         .spawn()?;
-    let started = Instant::now();
-    loop {
-        if let Some(exit) = child.try_wait()? {
-            return Ok(exit.code().unwrap_or(-1));
-        }
-        if started.elapsed() > TIMEOUT {
-            child.kill()?;
-            child.wait()?;
-            return Ok(-2);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    process::wait(child, TIMEOUT)
 }
 
-/// One failed tool never stops the run.
-fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
+/// One failed tool never stops the run; what went wrong is added to `failed`.
+fn store(case: &Case, done: Finished, progress: Progress, failed: &mut Vec<String>) -> Result<()> {
     let tool = done.tool;
     let csvs = csv_files(&done.out);
     let (status, code) = match &done.outcome {
         Ok(0) if csvs.is_empty() => ("no output", Some(0)),
         Ok(0) => ("ok", Some(0)),
-        Ok(code) => ("failed", Some(*code)),
+        Ok(code) => {
+            let why = if *code == -2 { "stopped after an hour".to_string() } else { format!("exit code {code}") };
+            failed.push(format!("{}: failed, {why}", tool.name));
+            ("failed", Some(*code))
+        }
         Err(error) => {
-            progress(&format!("{}: failed: {error}", tool.name));
+            let said = format!("{}: failed: {error:#}", tool.name);
+            progress(&said);
+            failed.push(said);
             ("failed", None)
         }
     };
@@ -505,9 +549,73 @@ fn store(case: &Case, done: Finished, progress: Progress) -> Result<()> {
             .and_then(|()| ingest::note_origin(case, tool, &csv, done.file.as_deref(), &done.out));
         if let Err(error) = loaded {
             let name = csv.file_name().unwrap_or_default().to_string_lossy();
-            progress(&format!("{}: could not load {name}: {error}", tool.name));
+            let said = format!("{}: could not load {name}: {error:#}", tool.name);
+            progress(&said);
+            failed.push(said);
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_completed_run_changes_the_case() {
+        let dir = std::env::temp_dir().join(format!("ah-run-{}", std::process::id()));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        for (evidence, name, text) in [(&first, "old.txt", "old words"), (&second, "new.txt", "new words")] {
+            let user = evidence.join("Users").join("ann");
+            std::fs::create_dir_all(&user).unwrap();
+            std::fs::write(user.join(name), text).unwrap();
+        }
+        let case = Case::open(&dir.join("case")).unwrap();
+        // Only a built-in pass, so no program is looked for or started.
+        let only = vec!["content".to_string()];
+        let state = |case: &Case| -> (String, String, String) {
+            let one = |sql: &str| case.db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+            (
+                one("SELECT value FROM info WHERE key = 'evidence'"),
+                one("SELECT string_agg(path, ',') FROM files"),
+                one("SELECT string_agg(path, ',') FROM content"),
+            )
+        };
+        assert_eq!(run(&case, &first, Some(&only), &|_| {}).unwrap(), Vec::<String>::new());
+        let before = state(&case);
+        assert_eq!(before.1, "Users/ann/old.txt");
+
+        // Looking at other evidence leaves the case alone.
+        scan(&case, &second, &|_| {}).unwrap();
+        assert_eq!(state(&case), before);
+
+        // So does a run that is cancelled after its files were extracted.
+        let flag = Arc::new(AtomicBool::new(false));
+        stop::follow(flag.clone());
+        let cancel = |said: &str| {
+            if said.starts_with("Extracted in") {
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+        assert_eq!(run(&case, &second, Some(&only), &cancel).unwrap_err().to_string(), "cancelled");
+        stop::follow(Default::default());
+        assert_eq!(state(&case), before);
+
+        // A second connection reads while the run replaces the results: at worst an error.
+        let reader = Mutex::new(case.another().unwrap());
+        let look = |_: &str| {
+            let reader = reader.lock().unwrap();
+            let _ = crate::query::tables(&reader);
+            let _ = crate::query::page(&reader, "events", &Default::default(), 0, 10);
+        };
+        run(&case, &second, Some(&only), &look).unwrap();
+        assert_eq!(state(&case).1, "Users/ann/new.txt");
+        assert_eq!(state(&reader.lock().unwrap()), state(&case));
+        drop(reader);
+        drop(case);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -6,6 +6,11 @@ use anyhow::Result;
 use duckdb::{params, params_from_iter};
 use regex::{Regex, RegexBuilder};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Set from the moment the timeline is emptied; the app clears it when the job ends. Event ids
+/// change with a rebuild, so a tag placed by an id read earlier could land on another event.
+pub static REBUILDING: Mutex<bool> = Mutex::new(false);
 
 pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -267,7 +272,10 @@ fn template(text: &str, known: &[String], values: &mut Vec<String>) -> String {
     if parts.is_empty() { "''".to_string() } else { parts.join(" || ") }
 }
 
-pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
+/// Empty the timeline, setting tags aside, before the tables behind it are replaced: an event
+/// must never point at a row that is no longer the one it was made from.
+pub fn clear_events(case: &Case) -> Result<()> {
+    *REBUILDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
     // Event ids change on every run, so remember tags by what the event says.
     // If a run is interrupted, tags stay in kept_tags and are restored by the next one.
     case.db.execute_batch(
@@ -275,9 +283,14 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
            description VARCHAR, tag VARCHAR, note VARCHAR, created_at TIMESTAMP);
          INSERT INTO kept_tags SELECT e.ts_utc, e.event_type, e.artifact, e.path, e.description, t.tag, t.note, t.created_at
            FROM tags t JOIN events e ON e.id = t.event_id;
-         BEGIN; DELETE FROM events; DELETE FROM tags; COMMIT;
-         CREATE OR REPLACE SEQUENCE event_id;",
+         BEGIN; DELETE FROM events; DELETE FROM tags; COMMIT;",
     )?;
+    Ok(())
+}
+
+pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
+    clear_events(case)?;
+    case.db.execute_batch("CREATE OR REPLACE SEQUENCE event_id;")?;
     for tool in tools {
         for output in &tool.outputs {
             let known = columns(case, &output.table)?;
@@ -351,6 +364,8 @@ mod tests {
         case.db.execute_batch("CREATE TABLE d_t(t VARCHAR, n VARCHAR); INSERT INTO d_t VALUES ('2020-01-02 03:04:05','a');").unwrap();
         build_events(&case, &tools).unwrap();
         case.db.execute_batch("INSERT INTO tags SELECT id, 'bad', 'n', now()::TIMESTAMP FROM events").unwrap();
+        // As in a run: emptied before the tables are replaced, built again after.
+        clear_events(&case).unwrap();
         build_events(&case, &tools).unwrap();
         let tag: String = case.db.query_row("SELECT t.tag FROM tags t JOIN events e ON e.id = t.event_id", [], |r| r.get(0)).unwrap();
         assert_eq!(tag, "bad");

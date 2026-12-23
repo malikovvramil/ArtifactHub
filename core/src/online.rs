@@ -1,7 +1,7 @@
 //! The one check that goes online, and only when the examiner asks for it: SHA-1 hashes of the
 //! evidence programs are sent to CIRCL hashlookup. No names, paths or file contents are sent.
 use crate::evidence::{Item, Source};
-use crate::{ingest, native, toolmgr};
+use crate::{ingest, native, stop, toolmgr};
 use anyhow::{bail, Context, Result};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap};
@@ -27,6 +27,7 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
     std::fs::create_dir_all(out)?;
     let mut files = Vec::new();
     for item in items {
+        stop::check()?;
         if item.size == 0 || item.path.ends_with(".FileSlack") {
             continue;
         }
@@ -40,6 +41,7 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
     let mut problem = None;
     let mut failed_in_a_row = 0;
     for batch in hashes.chunks(BATCH) {
+        stop::check()?;
         // Three failures mean the service is not reachable; the rest is not tried.
         let answer = if failed_in_a_row < 3 { ask(batch).and_then(|body| listed(&body)) } else { Err(anyhow::anyhow!("not reachable")) };
         match answer {

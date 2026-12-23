@@ -59,6 +59,8 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const [hideEmpty, setHideEmpty] = useState(() => stored("hideEmpty", true));
   const [choosing, setChoosing] = useState(false);
   const [saved, setSaved] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const valuesAsked = useRef(0);
   const [dumped, setDumped] = useState<string[]>([]);
   const root = useRef<HTMLDivElement>(null);
   const search = useContext(SearchEverywhere);
@@ -95,6 +97,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   useEffect(() => void views.set(source, { filter, offset }), [source, filter, offset]);
 
   const change = (f: Filter) => {
+    valuesAsked.current++;
     setFilter(f);
     setOffset(0);
     setFacets(undefined);
@@ -133,6 +136,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
     const press = (e: KeyboardEvent) => {
       if (!root.current || getComputedStyle(root.current).visibility !== "visible") return;
       if (e.key === "Escape") {
+        valuesAsked.current++;
         setMenu(undefined);
         setFacets(undefined);
         setChoosing(false);
@@ -158,8 +162,22 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       },
     });
 
-  const showValues = (column: string) =>
-    api.facets(source, column, full(filter)).then((values) => setFacets({ column, values }), (e) => onError(String(e)));
+  // One side panel at a time: together they would leave no room for the rows.
+  const closePanels = () => {
+    valuesAsked.current++;
+    setChoosing(false);
+    setListed(undefined);
+    setFacets(undefined);
+    setOnline(undefined);
+  };
+  const showValues = (column: string) => {
+    closePanels();
+    const id = valuesAsked.current;
+    api.facets(source, column, full(filter)).then(
+      (values) => id === valuesAsked.current && setFacets({ column, values }),
+      (e) => onError(String(e)),
+    );
+  };
 
   const select = (r: number) => {
     if (!data) return;
@@ -213,6 +231,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
 
   const exportAll = () => {
     setSaved("Exporting…");
+    setExporting(true);
     api.export(source, full(filter)).then(
       ([path, rows]) => {
         const left = known.on && data?.hidden ? `; ${data.hidden.toLocaleString()} known-good rows left out` : "";
@@ -222,7 +241,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         setSaved("");
         onError(String(e));
       },
-    );
+    ).finally(() => setExporting(false));
   };
 
   const all = (data?.columns ?? []).map((c, i) => [c, i] as const).filter(([c]) => !hide.includes(c));
@@ -237,11 +256,11 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       <div className="toolbar">
         <FilterBar source={source} columns={data?.columns ?? []} filter={filter} onChange={change} />
         <div className="row">
-          <button aria-expanded={choosing} onClick={() => setChoosing(!choosing)}>Columns</button>
-          <button disabled={!total} onClick={exportAll}>Export CSV</button>
+          <button aria-expanded={choosing} onClick={() => { closePanels(); setChoosing(!choosing); }}>Columns</button>
+          <button disabled={!total || exporting} onClick={exportAll}>Export CSV</button>
           {toolbar}
           {/^(files|file_hashes|online_hashes|virustotal|mhr_hashes|bazaar_hashes)$/.test(source) && (
-            <button aria-expanded={!!online} onClick={() => setOnline(online ? undefined : {})}>Online checks</button>
+            <button aria-expanded={!!online} onClick={() => { closePanels(); setOnline(online ? undefined : {}); }}>Online checks</button>
           )}
           {judged && <>
           <label className="check" title="Leaves out Windows' own component folders and the paths you listed. Nothing is deleted.">
@@ -249,7 +268,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             Hide known-good
           </label>
           <button aria-expanded={listed !== undefined}
-            onClick={() => setListed(listed === undefined ? known.rules.join("\n") : undefined)}>
+            onClick={() => { closePanels(); setListed(listed === undefined ? known.rules.join("\n") : undefined); }}>
             Known list
           </button>
           </>}
@@ -403,7 +422,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             <button key={label} onClick={() => dump(kind, value)}>{label}</button>
           ))}
           <button disabled={!menu.file} onClick={() => menu.file && openFile(menu.file)}>Open file</button>
-          <button disabled={!menu.file} title="Sends the file's hash only" onClick={() => menu.file && setOnline({ file: menu.file })}>
+          <button disabled={!menu.file} title="Sends the file's hash only" onClick={() => { if (menu.file) { closePanels(); setOnline({ file: menu.file }); } }}>
             Check online
           </button>
           <button disabled={!menu.file} onClick={() => menu.file && keepSample(menu.file)}>Add file to Samples</button>
