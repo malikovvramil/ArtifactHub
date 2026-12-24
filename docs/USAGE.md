@@ -50,8 +50,8 @@ sends the first half of each NT hash, without user names, to that free website.
 ## Settings
 
 API keys, offline mode, theme, how times are shown and where new cases are made.
-**Offline** blocks every online lookup of the app, and Volatility's symbol
-downloads.
+**Offline** blocks every lookup the app sends itself, and Volatility's symbol
+downloads. The "Open on …" buttons still open the service's page in your browser.
 
 ## Memory images
 
@@ -128,7 +128,7 @@ events in the Timeline and Search:
   it was contacted at regular intervals (beaconing). It is made again after a disk
   or memory run.
 
-Right-click a row and choose **Follow TCP / UDP / HTTP stream** to read one
+Right-click a row and choose **Follow stream** (TCP, UDP or HTTP) to read one
 conversation, both sides in colour, as text or hex, with a find box. "Copy
 Wireshark filter" gives the filter that shows the same conversation in Wireshark.
 **Decode** beside a message opens its bytes on the Decode page, where XOR takes a
@@ -184,8 +184,9 @@ files.
 | Team Cymru Malware Hash Registry | none | tick it in the Case tab | non-commercial; query is not encrypted |
 
 Keys are entered under "API keys" and kept encrypted for your Windows account in
-`vt.key`, `mb.key` and `abuseipdb.key`, which Git ignores. A file a service
-detects or lists is never hidden as known-good once that result is in the case.
+`vt.key`, `mb.key` and `abuseipdb.key`, which Git ignores. Files flagged by
+VirusTotal checks, or by the MalwareBazaar, Team Cymru or CIRCL runs from the Case
+tab, are never hidden as known-good.
 
 A listed hash means the file is known, not that it is safe.
 

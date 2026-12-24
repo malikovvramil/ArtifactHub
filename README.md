@@ -7,7 +7,13 @@ packet capture; it runs Eric Zimmerman's tools, Volatility 3, tshark and its own
 parsers side by side, and puts the results in one case that you can search,
 filter and correlate.
 
-<!-- screenshots -->
+![Overview of a network capture](docs/screenshots/overview.png)
+
+| Timeline | Indicators |
+|---|---|
+| ![One timeline](docs/screenshots/timeline.png) | ![Indicators list](docs/screenshots/indicators.png) |
+
+*The screenshots show made-up data.*
 
 ## What it does
 
@@ -43,7 +49,8 @@ filter and correlate.
 ## Privacy and safety
 
 Online lookups are **off until you ask for them**, and an **Offline** setting blocks
-them all. Only hashes or single values (an address, a domain, a URL) are sent,
+every lookup the app sends itself (the "Open on …" buttons still open the service's
+page in your browser). Only hashes or single values (an address, a domain, a URL) are sent,
 never files. API keys are stored encrypted for your Windows account.
 
 Evidence is only read. Programs from the evidence are never run; files you take out
