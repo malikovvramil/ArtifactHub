@@ -3,7 +3,11 @@
 //!               ah programs <case folder>
 //!               ah passwords <case folder> <wordlist>
 //!               ah extract <evidence> <path pattern> <output folder>
-//!               ah view <case folder> <evidence file>
+//!               ah view <case folder> <evidence file> [words]
+//!               ah memory <image> <case folder> [plugin ids...] [pagefile=<path>]
+//!               ah links <case folder>
+//!               ah dump <case folder> <file|program|memory|dlls|injected> <offset or PID>
+//!               ah collect <case folder>
 //!               ah pcap <capture> <case folder>
 //!               ah zeek <logs folder or file> <case folder>
 use artifacthub_core::evidence::{safe_relpath, Source};
@@ -18,7 +22,11 @@ const USAGE: &str = "usage: ah <evidence> <case folder> [tool ids...]
        ah programs <case folder>
        ah passwords <case folder> <wordlist>
        ah extract <evidence> <path pattern> <output folder>
-       ah view <case folder> <evidence file>
+       ah view <case folder> <evidence file> [words]
+       ah memory <image> <case folder> [plugin ids...] [pagefile=<path>]
+       ah links <case folder>
+       ah dump <case folder> <file|program|memory|dlls|injected> <offset or PID>
+       ah collect <case folder>
        ah pcap <capture> <case folder>
        ah zeek <logs folder or file> <case folder>
        ah add <case folder> <file or folder outside the evidence>...

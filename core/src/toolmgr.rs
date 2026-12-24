@@ -26,16 +26,23 @@ pub fn hidden(command: &mut Command) -> &mut Command {
     command
 }
 
-/// The folder that holds `tools\` and `cases\`: ARTIFACTHUB_HOME, else the first
-/// ancestor of the executable that has a `tools` folder, else next to the executable.
+/// The folder that holds `tools\` and `cases\`: ARTIFACTHUB_HOME, else the one
+/// found from where the executable is.
 pub fn home() -> PathBuf {
-    if let Some(home) = std::env::var_os("ARTIFACTHUB_HOME") {
-        return home.into();
+    match std::env::var_os("ARTIFACTHUB_HOME") {
+        Some(home) => home.into(),
+        None => home_of(&std::env::current_exe().unwrap_or_default()),
     }
-    let exe = std::env::current_exe().unwrap_or_default();
-    exe.ancestors()
-        .skip(1)
+}
+
+/// The first ancestor of the executable that has a `tools` folder, else the source
+/// checkout it was built in (so that cases and keys do not land in `target\`, which
+/// `cargo clean` removes), else the folder of the executable.
+fn home_of(exe: &Path) -> PathBuf {
+    let above = || exe.ancestors().skip(1);
+    above()
         .find(|dir| dir.join("tools").is_dir())
+        .or_else(|| above().find(|dir| dir.join("Cargo.toml").is_file()))
         .or_else(|| exe.parent())
         .map(Path::to_path_buf)
         .unwrap_or_default()
@@ -111,4 +118,23 @@ pub fn resolve(names: &[String]) -> Result<HashMap<String, Status>> {
         result.insert(name, Status { path, signed: trusted, sha256: hash });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn home_is_the_tools_folder_then_the_checkout_then_beside_the_program() {
+        let root = std::env::temp_dir().join(format!("ah-home-{}", std::process::id()));
+        let bin = root.join("target").join("release");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("artifacthub.exe");
+        assert_eq!(home_of(&exe), bin);
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        assert_eq!(home_of(&exe), root);
+        std::fs::create_dir(bin.join("tools")).unwrap();
+        assert_eq!(home_of(&exe), bin);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -1,184 +1,120 @@
-﻿# ArtifactHub
+# ArtifactHub
 
-One Windows app for Eric Zimmerman's forensic tools: import an AD1 image, a disk
-image or a triage folder, run the parsers side by side, and search everything in
-one place.
+[![build](https://github.com/malikovvramil/ArtifactHub/actions/workflows/ci.yml/badge.svg)](https://github.com/malikovvramil/ArtifactHub/actions/workflows/ci.yml)
 
-Disk images: E01, raw (`.dd`, `.raw`, `.img`) and split raw (`.001`), with MBR or
-GPT partitions. Only NTFS volumes are read. BitLocker volumes, EFS files and
-NTFS- or CompactOS-compressed files can not be read yet. VMDK is not supported.
+One Windows app for digital forensics. Give it a disk image, a memory image and a
+packet capture; it runs Eric Zimmerman's tools, Volatility 3, tshark and its own
+parsers side by side, and puts the results in one case that you can search,
+filter and correlate.
 
-## Build and run
+<!-- screenshots -->
 
-Needs Rust, Visual Studio C++ Build Tools, Node, the .NET runtime the tools use,
-and the tools themselves (Chocolatey install or a `tools\` folder).
+## What it does
+
+**Evidence**
+- AD1, E01, VHDX and raw disk images, triage folders (NTFS and FAT)
+- Memory images, with the page file
+- `.pcap` / `.pcapng` captures, or ready Zeek logs
+- A whole evidence folder at once, and several computers in one case
+
+**Parsing**
+- Zimmerman tools: MFT and USN journal, event logs, registry, Prefetch, Amcache,
+  Shimcache, LNK and Jump Lists, ShellBags, Recycle Bin, SRUM, SUM, browser and
+  other SQLite databases, Windows Timeline
+- Built in: local and domain accounts (SAM, SECURITY, NTDS.dit), Outlook mail,
+  Skype, IE/Edge WebCache, small and deleted files kept in the MFT, hidden and
+  disguised files, text inside files and databases
+- Memory: Volatility 3 plugins, dumping of files and processes
+- Network: conversations, DNS, HTTP, TLS names and certificates, carried files,
+  clear-text passwords, warnings, stream follow
+
+**Investigation**
+- One timeline for disk, memory and network, with tags and notes
+- Search across every table and every computer
+- Trace a file, user or value; execution chain with decoded PowerShell
+- Memory compared with the disk, remote addresses compared with the logs
+- Indicators list, known-good hiding, hex / registry / SQLite viewers, decoder
+
+**Detection**
+- Sigma rules on event logs, YARA rules on files and memory
+- Password check against a wordlist
+- Signatures and hash sets (NSRL), and optional online lookups
+
+## Privacy and safety
+
+Online lookups are **off until you ask for them**, and an **Offline** setting blocks
+them all. Only hashes or single values (an address, a domain, a URL) are sent,
+never files. API keys are stored encrypted for your Windows account.
+
+Evidence is only read. Programs from the evidence are never run; files you take out
+of it can be packed into a ZIP with the password `infected`.
+
+## Build
+
+Windows 10 or 11 (x64), with:
+
+- [Rust](https://rustup.rs/) 1.94 or newer and the Visual Studio C++ Build Tools
+- [Node.js](https://nodejs.org/) 22.12 or newer
+- the [.NET Desktop Runtime](https://dotnet.microsoft.com/download) 9 (newer builds
+  of the Zimmerman tools need 10)
 
 ```powershell
-npm --prefix ui install
+git clone https://github.com/malikovvramil/ArtifactHub.git
+cd ArtifactHub
+npm --prefix ui ci
 npm --prefix ui run build
 cargo build --release
 .\target\release\artifacthub.exe
 ```
 
-Command line: `.\target\release\ah.exe <evidence> <case folder>`
+Build the UI before `cargo build`: the app embeds `ui\dist`. The first build takes
+a while, as DuckDB is compiled from source.
 
-Tool definitions are in `defs\`, one YAML file per parser.
+Command line: `.\target\release\ah.exe <evidence> <case folder>`, see
+[all commands](docs/USAGE.md#command-line).
 
-## Memory images
+## Tools you download yourself
 
-A Windows RAM image can be analysed on its own or added to a case that has a
-disk. The work is done by [Volatility 3](https://github.com/volatilityfoundation/volatility3),
-run as a separate program. Get `volatility3-win-exes-2.28.2.zip` from its release
-page and unpack it into `tools\volatility3\bin`. Only the `vol.exe` of that
-release is run.
+None of these are in the repository. Make a `tools` folder in the repository root.
+A part whose tool is missing does not run; the rest works.
 
-On the Case screen choose the image (and the pagefile, if you have it), tick the
-plugins and press **Analyse memory**. Results are the "Memory:" tables, the
-"Memory" page of the Overview and events in the same timeline as the disk.
+| Tool | Used for | Put it in |
+|---|---|---|
+| [Eric Zimmerman's tools](https://ericzimmerman.github.io/) | disk artifacts | anywhere under `tools\` (or install with Chocolatey). RECmd needs its `BatchExamples` folder |
+| [Volatility 3](https://github.com/volatilityfoundation/volatility3/releases), `volatility3-win-exes-2.28.2.zip` | memory | `tools\volatility3\bin\` |
+| [Wireshark](https://www.wireshark.org/) | captures | installed in `Program Files` |
+| [YARA-X](https://github.com/VirusTotal/yara-x/releases) **1.25.0**, C API library | YARA | `tools\yara-x-capi\yara_x_capi.dll` |
+| [YARA Forge](https://github.com/YARAHQ/yara-forge/releases), core rules | YARA | `tools\yara-forge\packages\core\yara-rules-core.yar` |
+| [Sigma](https://github.com/SigmaHQ/sigma/releases), `sigma_core.zip` | Sigma | `tools\sigma\rules\` |
+| NSRL RDSv3 or your own hash lists | known files | `hashsets\` |
 
-The first time, Volatility downloads Windows symbol files from Microsoft (their
-name and ID are sent, nothing from the image). Tick **Offline** to prevent this;
-analysis then needs the symbols already in `tools\volatility3\symbols`.
+The Zimmerman tools and Wireshark are run only with their publisher's signature,
+Volatility and the YARA-X library only with the expected SHA-256.
 
-### Memory and disk side by side
+Set `ARTIFACTHUB_HOME` to keep `tools\`, `cases\`, settings and keys somewhere else.
 
-After a memory or disk run two tables are made again:
+## Documentation
 
-- **Processes compared with the disk**: for each process its file on the disk,
-  Prefetch runs, Amcache hash, signature, what starts it (service, Run key,
-  task), its connections, and what stands out about it (injected code, hidden,
-  wrong folder, unexpected parent, file not on the disk).
-- **Remote addresses and the logs**: each address in memory and the event log
-  records that name it.
+- [Using ArtifactHub](docs/USAGE.md): cases, memory, captures, lookups, command line
+- Parser definitions: `defs\` (one YAML file per parser), `core\memory.yaml`,
+  `core\pcap.yaml`. They are compiled into the program.
 
-These are hints to check, not verdicts.
+## Development
 
-### Taking files out
+```powershell
+cargo test --release -p artifacthub-core
+```
 
-Right-click a row of a "Memory:" table to dump a file (from `Files in memory`)
-or a process (program, injected code, DLLs, all memory). Right-click any file to
-add it to **Samples**. The Samples screen writes them into a ZIP with the
-password `infected`, for a malware analysis machine; "Collect what stands out"
-dumps the marked processes first. ArtifactHub never runs these files.
+`core\` is the library and the `ah` command, `src-tauri\` the Tauri window, `ui\` the
+React interface.
 
-Dumps and samples are ordinary files in the case folder, so antivirus on this
-computer may remove malicious ones. Missing ones are reported.
+## A note on results
 
-Volatility has its own [license](https://github.com/volatilityfoundation/volatility3/blob/develop/LICENSE.txt)
-(VSL 1.0): software that runs it and reads its results must have its source
-published when it is given to others.
+This is a student project made for learning digital forensics. Flags, warnings and
+rule matches are pointers to check, not verdicts. Verify what matters with a second
+tool.
 
-## Packet captures
+## Licence
 
-A `.pcap` or `.pcapng` file can be analysed on its own or added to a case that has
-a disk or memory. It is read by `tshark` from an installed
-[Wireshark](https://www.wireshark.org/) (`Program Files\Wireshark`), which is run
-only when it carries the Wireshark Foundation's signature.
-
-On the Case screen choose the file and press **Analyse capture**, or use
-`.\target\release\ah.exe pcap <capture> <case folder>`. Keep the case folder
-outside the folder the capture is in.
-
-Results are the "Capture:" tables, the "Network capture" page of the Overview and
-events in the Timeline and Search:
-
-- conversations, DNS lookups, HTTP requests and TLS server names; a TCP
-  conversation says how it went (no answer, refused, reset, closed);
-- **server certificates** that went unencrypted (up to TLS 1.2): who it is for,
-  who issued it, when it is valid and whether it is self-signed;
-- **warnings**: port scans and address sweeps, names that look like DNS
-  tunneling, self-signed and expired certificates. They are pointers, not proof;
-- **unencrypted messages**, so that Search finds words that went over the wire;
-- **files in the traffic**, with their type, size, SHA-256 and, for documents, text;
-- **hosts** (address, MAC, names, user names) and **passwords sent unencrypted**;
-- **processes**, when the `.pcapng` records them (Windows captures by Dumpcap 5 do):
-  PID, command line, parent, user, start time, and which process each conversation
-  and request belongs to;
-- **addresses beside memory and the logs**: each address next to the processes
-  memory shows talking to it and the event log records that name it, and whether
-  it was contacted at regular intervals (beaconing). It is made again after a disk
-  or memory run.
-
-Right-click a row and choose **Follow TCP / UDP / HTTP stream** to read one
-conversation, both sides in colour, as text or hex, with a find box. "Copy
-Wireshark filter" gives the filter that shows the same conversation in Wireshark.
-**Decode** beside a message opens its bytes on the Decode page, where XOR takes a
-one-byte, hex or text key.
-
-**Hide noise** leaves out device discovery and vendors' update, telemetry and
-certificate traffic. Right-click a name or address to hide your own as well. Rows
-that memory, the logs, a transferred file or a password point to stay, the number
-hidden is shown, and nothing is deleted. A name in traffic can be forged, so turn
-it off before concluding something is not there.
-
-Nothing is looked up on the network, and transferred files are never written to
-disk, as they can be live malware. Encrypted traffic is not decrypted. Files sent
-over SMB are not put together again.
-
-## Zeek (Bro) logs
-
-Logs that Zeek has already written can be used in place of a capture. Zeek is not
-needed and nothing is run. On the Case screen press **Zeek logs…**, choose their
-folder and press **Import Zeek logs**, or use
-`.\target\release\ah.exe zeek <logs folder or file> <case folder>`. Giving one
-`.log` or `.log.gz` file reads the whole folder it is in; subfolders are not read.
-
-Read: `conn`, `dns`, `http`, `ssl`, `x509`, `files`, `notice` and `weird` logs, as
-TSV or JSON lines, plain or gzip, rotated names included. They fill the same
-"Capture:" tables, Overview page, Timeline and Search as a capture, and replace an
-earlier capture of the case. Lines that can not be read are skipped and counted.
-The warnings are those of Zeek's own `notice` and `weird` logs.
-
-What Zeek does not record stays empty: no streams to follow, Wireshark filters,
-processes, message contents, hosts or passwords. Files are listed from
-`files.log` with the hashes Zeek made (SHA-256 only if it was set up to; MD5 and
-SHA-1 are in the Text column); what Zeek extracted is never opened.
-
-## Signatures and hashes
-
-"Signatures and known hashes" checks each program's Windows signature on this
-computer and looks its hash up in the sets placed in `hashsets\`: NSRL RDSv3
-databases (`.db`) or text lists of SHA-1 / SHA-256 values (`.txt`, `.csv`).
-
-"Online hash lookup (CIRCL)" is off unless ticked. It sends the SHA-1 of each
-program, and nothing else, to [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/),
-whose data is licensed CC-BY.
-
-Right-click any file and choose "Check online" for one file. The services are
-ticked in that panel; only VirusTotal is on at first. Only hashes are sent, never
-files.
-
-| Service | Key | All programs | Terms |
-|---|---|---|---|
-| VirusTotal | yours | "Online checks" button: unsigned ones, four a minute | free key: not for business work |
-| MalwareBazaar (abuse.ch) | yours, free | tick it in the Case tab | not-for-profit |
-| Team Cymru Malware Hash Registry | none | tick it in the Case tab | non-commercial; query is not encrypted |
-
-Keys are entered under "API keys" and kept encrypted for your Windows account in
-`vt.key`, `mb.key` and `abuseipdb.key`, which Git ignores. A file a service
-detects or lists is never hidden as known-good once that result is in the case.
-
-A listed hash means the file is known, not that it is safe.
-
-## Reputation of addresses, domains, URLs and hashes
-
-In the Indicators tab, "Check reputation" asks about the ticked rows, or all
-that are listed, after showing how many requests go where. In any data table,
-right-click a value and choose "Check reputation" for that one.
-
-| Service | Takes | Key | Limit and terms |
-|---|---|---|---|
-| VirusTotal | IP, domain, URL, hash | yours | free: 4 a minute, 500 a day; not for business work |
-| AbuseIPDB | IP | yours, free at abuseipdb.com | 1,000 a day |
-| ThreatFox (abuse.ch) | IP, domain, URL, hash | the MalwareBazaar one | fair use; not for commercial use |
-
-Nothing is sent until you click, and only the value itself. Never sent: private
-and reserved addresses, internal names (no dot, `.local`, `.lan`, `.corp` and
-the like) and names holding the case's own computer, domain or user names as far
-as the case knows them. A URL goes without user info, query string and fragment;
-only web and FTP URLs go at all. An address counts as listed by ThreatFox when
-it is listed alone or with any port.
-
-The answers are kept in the case (table "Reputation checks"), survive a new disk
-run and are not asked again unless you choose "Ask again". "No detections" or
-"not listed" does not mean safe.
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md). Volatility 3 has
+its own licence (VSL 1.0).

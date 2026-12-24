@@ -17,3 +17,7 @@ target/
 *.pcap
 *.pcapng
 *.cap
+.claude/
+docs/PLAN*.md
+src-tauri/gen/
+*.old*.exe
