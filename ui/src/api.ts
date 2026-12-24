@@ -32,6 +32,8 @@ const cleanRule = (r: Rule): Rule | null => {
 /** The number of rows, and (slice, artifact, event type, log channel) for each kind a slice holds. */
 export type Strip = [number, [number, string, string, string][]];
 
+export type Clock = { zone: string; offset: number | null; capture: { minutes: number; connections: number } | null };
+
 export const clean = (f: Filter): Filter => ({
   ...f,
   from: validTime(f.from) ? f.from.trim() : "",
@@ -127,6 +129,8 @@ export const api = {
   memoryRun: (image: string, pagefile: string, plugins: string[], offline: boolean) =>
     invoke<string[]>("memory_run", { image, pagefile, plugins, offline }),
   // The capture or Zeek logs the open case was given (empty when neither); true for Zeek logs.
+  // The computer's time zone, and whether its clock agreed with a capture.
+  clock: () => invoke<Clock>("case_clock"),
   casePcap: () => invoke<[string, boolean]>("case_pcap"),
   // Returns what went wrong without stopping the run.
   pcapRun: (path: string) => invoke<string[]>("pcap_run", { path }),

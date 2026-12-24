@@ -1,2 +1,8 @@
 .list .count { color: var(--dim); font-variant-numeric: tabular-nums; }
 .list details.empty summary { margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--dim); }
+
+/* The time zone, and a warning when the clock disagrees with a capture. */
+.clock { align-self: stretch; padding: 6px 10px; border: 1px solid var(--line); border-radius: 4px; }
+.clock p { margin: 2px 0; }
+.clock .note { padding: 0; }
+.clock.wrong { border-color: #d9a400; background: light-dark(#fbf4cf, #353116); }

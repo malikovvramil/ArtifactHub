@@ -1,5 +1,6 @@
 //! Programs in the evidence: their hashes, whether Windows accepts their signature, and whether a
 //! hash set kept on this computer lists them. Nothing is sent anywhere.
+use crate::engine::{parallel, workers, Progress};
 use crate::evidence::{Item, Source};
 use crate::{ingest, native, signature, stop};
 use anyhow::Result;
@@ -9,6 +10,7 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
 
@@ -22,56 +24,38 @@ pub struct Checked {
 }
 
 /// Check every chosen file and write `hashes.csv`. `sets` holds NSRL databases and hash lists.
-pub fn check(source: &Source, items: &[&Item], sets: &Path, out: &Path) -> Result<Checked> {
+pub fn check(source: &Source, items: &[&Item], sets: &Path, out: &Path, progress: Progress) -> Result<Checked> {
     std::fs::create_dir_all(out)?;
     let mut rows = Vec::new();
     let mut hashes = HashSet::new();
     let mut too_large = 0;
-    for (number, item) in items.iter().enumerate() {
-        stop::check()?;
-        if item.size == 0 || item.path.ends_with(".FileSlack") {
-            continue;
-        }
-        let row = |status: &str, signer: String, sha1: String, sha256: String| {
-            vec![
-                ingest::user_of_path(&item.path).unwrap_or_default(),
-                item.path.clone(),
-                status.into(),
-                signer,
-                String::new(),
-                item.size.to_string(),
-                sha1,
-                sha256,
-            ]
-        };
-        // A file that can not be checked is still listed: leaving it out would look like a pass.
-        if item.size > MAX_SIZE {
-            too_large += 1;
-            rows.push(row("not checked: too large", String::new(), String::new(), String::new()));
-            continue;
-        }
-        let Ok(data) = source.read(item) else {
-            rows.push(row("not checked: could not be read", String::new(), String::new(), String::new()));
-            continue;
-        };
-        let sha1 = format!("{:X}", Sha1::digest(&data));
-        let sha256 = format!("{:X}", Sha256::digest(&data));
-        // Windows can only verify a file on disk; the name says it is not to be run. A new name each
-        // time, so one that antivirus holds does not stop the rest.
-        let copy = out.join(format!("check-{number}.tmp"));
-        let (status, signer) = match std::fs::write(&copy, &data) {
-            Ok(()) => {
-                let found = signature::check(&copy);
-                (found.status, found.signer)
+    let jobs: Vec<(usize, &Item)> = items
+        .iter()
+        .filter(|i| i.size > 0 && !i.path.ends_with(".FileSlack"))
+        .copied()
+        .enumerate()
+        .collect();
+    let total = jobs.len();
+    // A whole Windows has tens of thousands: without a count this looks stuck.
+    let mut said = Instant::now();
+    // Several at once: the time goes into Windows and antivirus looking at each copy.
+    parallel(
+        jobs,
+        workers(8),
+        |(number, item)| check_one(source, number, item, out),
+        |found| {
+            stop::check()?;
+            let (row, over) = found?;
+            too_large += over as usize;
+            hashes.extend(row[6..8].iter().filter(|h| !h.is_empty()).cloned());
+            rows.push(row);
+            if said.elapsed() >= Duration::from_secs(2) {
+                progress(&format!("Signatures: {} of {total}", rows.len()));
+                said = Instant::now();
             }
-            // Antivirus may refuse the copy; the hashes still count.
-            Err(_) => ("could not be verified", String::new()),
-        };
-        let _ = std::fs::remove_file(&copy);
-        hashes.insert(sha256.clone());
-        hashes.insert(sha1.clone());
-        rows.push(row(status, signer, sha1, sha256));
-    }
+            Ok(())
+        },
+    )?;
     let (known, count, unreadable) = look_up(sets, &hashes);
     let mut listed = 0;
     for row in &mut rows {
@@ -93,6 +77,45 @@ pub fn check(source: &Source, items: &[&Item], sets: &Path, out: &Path) -> Resul
     let columns = ["User", "path", "signature", "signer", "in_hash_set", "size", "sha1", "sha256"];
     native::write_csv(&out.join("hashes.csv"), &columns, &rows)?;
     Ok(Checked { read: rows.len(), listed, too_large, sets: count, unreadable })
+}
+
+/// The row of one file, and whether it was too large to read.
+fn check_one(source: &Source, number: usize, item: &Item, out: &Path) -> Result<(Vec<String>, bool)> {
+    stop::check()?;
+    let row = |status: &str, signer: String, sha1: String, sha256: String| {
+        vec![
+            ingest::user_of_path(&item.path).unwrap_or_default(),
+            item.path.clone(),
+            status.into(),
+            signer,
+            String::new(),
+            item.size.to_string(),
+            sha1,
+            sha256,
+        ]
+    };
+    // A file that can not be checked is still listed: leaving it out would look like a pass.
+    if item.size > MAX_SIZE {
+        return Ok((row("not checked: too large", String::new(), String::new(), String::new()), true));
+    }
+    let Ok(data) = source.read(item) else {
+        return Ok((row("not checked: could not be read", String::new(), String::new(), String::new()), false));
+    };
+    let sha1 = format!("{:X}", Sha1::digest(&data));
+    let sha256 = format!("{:X}", Sha256::digest(&data));
+    // Windows can only verify a file on disk; the name says it is not to be run. A new name each
+    // time, so one that antivirus holds does not stop the rest.
+    let copy = out.join(format!("check-{number}.tmp"));
+    let (status, signer) = match std::fs::write(&copy, &data) {
+        Ok(()) => {
+            let found = signature::check(&copy);
+            (found.status, found.signer)
+        }
+        // Antivirus may refuse the copy; the hashes still count.
+        Err(_) => ("could not be verified", String::new()),
+    };
+    let _ = std::fs::remove_file(&copy);
+    Ok((row(status, signer, sha1, sha256), false))
 }
 
 /// Which of the hashes (upper case) any set in the folder lists, with the name it gives them.

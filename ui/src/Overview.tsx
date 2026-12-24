@@ -1,6 +1,6 @@
 import { DataTable, useLayout, type Column } from "./DataTable";
 import { useEffect, useState } from "react";
-import { api, type Filter, type Page, type Rule } from "./api";
+import { api, type Clock, type Filter, type Page, type Rule } from "./api";
 import { Detail, type Entry } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { label } from "./labels";
@@ -322,6 +322,49 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
   );
 }
 
+/** Minutes ahead of UTC as "UTC−7" or "UTC+5:30". */
+const utc = (minutes: number) => {
+  const all = Math.abs(minutes);
+  const rest = all % 60;
+  return `UTC${minutes < 0 ? "−" : "+"}${Math.floor(all / 60)}${rest ? `:${String(rest).padStart(2, "0")}` : ""}`;
+};
+/** A length of time such as "1 h" or "1 h 5 min". */
+const span = (minutes: number) => {
+  const all = Math.abs(minutes);
+  return [all >= 60 && `${Math.floor(all / 60)} h`, all % 60 && `${all % 60} min`].filter(Boolean).join(" ");
+};
+
+/** The time zone the computer was set to, and what a capture says about its clock. */
+function TimeZoneNote() {
+  const [clock, setClock] = useState<Clock>();
+  useEffect(() => {
+    let current = true;
+    api.clock().then((c) => current && setClock(c), () => {});
+    return () => { current = false; };
+  }, []);
+  if (!clock || (!clock.zone && clock.offset === null && !clock.capture)) return null;
+  const { zone, offset, capture } = clock;
+  // Two minutes either way is an ordinary clock.
+  const off = !!capture && Math.abs(capture.minutes) > 2;
+  return (
+    <div className={off ? "clock wrong" : "clock"} role={off ? "alert" : undefined}>
+      <p>
+        <strong>Time zone:</strong> {zone || "not read"}{offset !== null && ` · ${utc(offset)}`}
+      </p>
+      {capture && off && (
+        <p>
+          <strong>The clock does not agree with the network capture.</strong> This computer's times are {span(capture.minutes)}{" "}
+          {capture.minutes > 0 ? "ahead of" : "behind"} it ({capture.connections.toLocaleString()} connections seen by both).
+          If the capture is right, {capture.minutes > 0 ? "take that off" : "add that to"} this computer's times
+          {offset !== null && `: its clock then reads like ${utc(offset + capture.minutes)}, while it is set to ${utc(offset)}`}.
+        </p>
+      )}
+      {capture && !off && <p className="note">The clock agrees with the network capture ({capture.connections.toLocaleString()} connections).</p>}
+      {!capture && <p className="note">Whether the clock was right can only be told against a network capture: none matches yet.</p>}
+    </div>
+  );
+}
+
 type OverviewProps = { onOpen: (source: string, filter: Filter) => void; onExecution: () => void; onError: (s: string) => void };
 
 export function Overview({ onOpen, onExecution, onError }: OverviewProps) {
@@ -426,6 +469,7 @@ export function Overview({ onOpen, onExecution, onError }: OverviewProps) {
           return (
             <div key={question.title} className={i === chosen ? "pane answers page" : "pane answers page off"}>
               <p className="note">{question.note}</p>
+              {question.title === "System" && <TimeZoneNote />}
               {cards.some((c) => c.source.startsWith("pcap_")) && (
                 <label className="check" title="Leaves out device discovery, vendors' update and certificate traffic, and the domains and addresses you listed. Rows that memory, the logs, a file or a password point to stay. Nothing is deleted.">
                   <input type="checkbox" checked={known.on} onChange={(e) => setKnown({ ...known, on: e.target.checked })} />

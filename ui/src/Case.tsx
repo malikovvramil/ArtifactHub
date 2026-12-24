@@ -14,22 +14,28 @@ export const sameFolder = (a: string, b: string) => {
   return plain(a) === plain(b);
 };
 
+// The same words as engine::READY.
+const READY = "Results are ready; file checks continue";
+
 // Plugins of this group take secrets out of the image, so they are only ever ticked by hand.
 const SECRETS = "Passwords";
 
-/** A part of the screen opened by its heading. It stays open while `held`: it has input or is running. */
+/** A part of the screen opened by its heading. It opens by itself once `held` (it has input or is running). */
 function Section({ title, hint, held, children }: { title: string; hint: string; held: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  // So that emptying a field does not fold the section away under the pointer.
-  if (held && !open) setOpen(true);
-  const shown = open || held;
+  const [open, setOpen] = useState(held);
+  const [had, setHad] = useState(held);
+  if (held !== had) {
+    setHad(held);
+    // Only ever opens: emptying a field must not fold the section away under the pointer.
+    if (held) setOpen(true);
+  }
   return (
     <div className="cs-section">
-      <button type="button" aria-expanded={shown} onClick={() => setOpen(held || !open)}>
-        <span aria-hidden="true">{shown ? "▾" : "▸"}</span> {title}
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span aria-hidden="true">{open ? "▾" : "▸"}</span> {title}
         <span className="note">{hint}</span>
       </button>
-      {shown && <div className="cs-body">{children}</div>}
+      {open && <div className="cs-body">{children}</div>}
     </div>
   );
 }
@@ -43,12 +49,14 @@ type Props = {
   /** The folder of the open case, empty when none is. */
   openFolder: string;
   onError: (s: string) => void;
+  /** What still runs after the results were shown; `done` once it has ended. */
+  onBehind: (line: string, done?: boolean) => void;
   /** This folder's case is now the open one, whether or not anything was read into it yet. */
   onSwitched: (folder: string) => void;
   onOpened: (folder: string, next?: "Overview" | "Artifacts" | "Case") => void;
 };
 
-export function CaseScreen({ folder, setFolder, evidence, setEvidence, openFolder, onError, onSwitched, onOpened }: Props) {
+export function CaseScreen({ folder, setFolder, evidence, setEvidence, openFolder, onError, onSwitched, onOpened, onBehind }: Props) {
   const [found, setFound] = useState<Found[]>([]);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
   const [log, setLog] = useState<string[]>([]);
@@ -111,9 +119,26 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, openFolde
 
   useEffect(() => {
     // Other screens report progress on the same channel.
-    const stop = listen<string>("progress", (e) => mine.current && setLog((l) => [...l.slice(-300), e.payload]));
+    const stop = listen<string>("progress", (e) => {
+      if (!mine.current) return;
+      setLog((l) => [...l.slice(-300), e.payload]);
+      // Everything but the file checks is in: show it, and let those carry on behind.
+      if (e.payload === READY) ready.current();
+    });
     return () => void stop.then((f) => f());
   }, []);
+
+  // The results of the running job were shown before it ended.
+  const early = useRef(false);
+  const ready = useRef(() => {});
+  ready.current = () => {
+    early.current = true;
+    onOpened(folder);
+  };
+  const line = log[log.length - 1] ?? "";
+  useEffect(() => {
+    if (early.current && busy) onBehind(line === READY ? "Checking files…" : line);
+  }, [line, busy]);
 
   // A scan belongs to the folder and evidence it was made with.
   useEffect(() => setFound([]), [folder, evidence]);
@@ -133,6 +158,9 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, openFolde
       onError(String(e));
     }
     mine.current = false;
+    // Stopped or failed after the results were shown.
+    if (early.current) onBehind("", true);
+    early.current = false;
     setBusy(false);
     setJob("");
     setAdding(false);
@@ -147,6 +175,8 @@ export function CaseScreen({ folder, setFolder, evidence, setEvidence, openFolde
   // With something failed or skipped the screen stays here, beside the log.
   const done = (problems: string[], next?: "Artifacts") => {
     setFailed(problems);
+    // Already on screen: whoever is reading it stays where they are.
+    if (early.current) return onBehind("", true);
     onOpened(folder, problems.length ? "Case" : next);
   };
 

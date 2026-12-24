@@ -2,12 +2,14 @@
 //! "mem_", so a disk run and a memory run of one case leave each other alone.
 use crate::case::{check_location, Case};
 use crate::defs::{Event, Output, Tool};
+use crate::evidence::safe_relpath;
 use crate::engine::{parallel, record, utc_text, workers, Progress, TIMEOUT};
 use crate::ingest::{self, columns, quote, tool_tables};
 use crate::{process, stop, toolmgr};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
@@ -376,6 +378,114 @@ fn dump_args(kind: &str, value: &str) -> Result<Vec<Vec<String>>> {
     })
 }
 
+/// One small file's content, as Volatility reads it out of an MFT record.
+#[derive(Deserialize)]
+struct Resident {
+    #[serde(rename = "Filename")]
+    name: Option<String>,
+    #[serde(rename = "Hexdump")]
+    hex: Option<String>,
+    #[serde(rename = "Record Number")]
+    number: Option<u64>,
+}
+
+impl Resident {
+    fn data(&self) -> Option<Vec<u8>> {
+        let bytes: std::result::Result<Vec<u8>, _> = self.hex.as_ref()?.split_whitespace().map(|h| u8::from_str_radix(h, 16)).collect();
+        bytes.ok().filter(|b| !b.is_empty())
+    }
+}
+
+/// Where a recycled file was, as its "$I" record says it.
+fn recycled_from(data: &[u8]) -> Option<String> {
+    let start = match u64::from_le_bytes(data.get(..8)?.try_into().ok()?) {
+        1 => 24,
+        2 => 28,
+        _ => return None,
+    };
+    let units = data.get(start..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0);
+    Some(String::from_utf16_lossy(&units.collect::<Vec<_>>()))
+}
+
+/// The contents that belong to `wanted`, a path without its drive: records with that name, and,
+/// for a recycled file, the "$R" records whose "$I" record names that path.
+fn resident_matches(records: &[Resident], wanted: &str) -> Vec<(u64, Vec<u8>)> {
+    let wanted = wanted.to_lowercase();
+    let mut names = vec![wanted.rsplit('\\').next().unwrap_or_default().to_string()];
+    for record in records {
+        let name = record.name.as_deref().unwrap_or_default().to_lowercase();
+        let Some(rest) = name.strip_prefix("$i") else { continue };
+        let was = record.data().and_then(|data| recycled_from(&data)).unwrap_or_default().to_lowercase();
+        if was.get(2..) == Some(wanted.as_str()) {
+            names.push(format!("$r{rest}"));
+        }
+    }
+    let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+    for record in records {
+        let name = record.name.as_deref().unwrap_or_default().to_lowercase();
+        if !names.contains(&name) {
+            continue;
+        }
+        // Memory often holds the same record more than once.
+        if let Some(item) = record.data().map(|data| (record.number.unwrap_or_default(), data)) {
+            if !found.contains(&item) {
+                found.push(item);
+            }
+        }
+    }
+    found.truncate(20);
+    found
+}
+
+/// A small file keeps its content in its own MFT record rather than in the file cache, so
+/// dumpfiles gives nothing for it. This takes it from the records still in memory.
+fn from_mft(case: &Case, setup: &Setup, tool: &Tool, offset: &str, inside: &str, notes: &Path) -> Result<Vec<String>> {
+    let wanted: Option<String> =
+        case.db.query_row("SELECT Name FROM mem_filescan WHERE lower(\"Offset\") = ?", [offset], |r| r.get(0)).ok();
+    let Some(wanted) = wanted else { return Ok(Vec::new()) };
+    let mut args = setup.args.clone();
+    if let Some(at) = args.iter().position(|a| a == "-r") {
+        args[at + 1] = "json".into();
+    }
+    let plugin = "windows.mftscan.ResidentData";
+    let started = utc_text(SystemTime::now());
+    let log = notes.join("mft.log");
+    let mut child = toolmgr::hidden(Command::new(&setup.exe).args(&args).arg(plugin))
+        .current_dir(notes)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log)?)
+        .spawn()
+        .context("Volatility could not be started")?;
+    // The output holds the text of every small file, attackers' scripts too, so it is read from
+    // the pipe and never written out.
+    let mut output = child.stdout.take().context("Volatility gave no output")?;
+    let reading = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        output.read_to_end(&mut data).map(|_| data)
+    });
+    let code = process::wait(child, TIMEOUT)?;
+    let data = reading.join().map_err(|_| anyhow!("Volatility's output could not be read"))??;
+    let records: Vec<Resident> = if code == 0 { serde_json::from_slice(&data)? } else { Vec::new() };
+    let name = safe_relpath(wanted.rsplit('\\').next().unwrap_or("file")).to_string_lossy().into_owned();
+    let mut made = Vec::new();
+    for (number, content) in resident_matches(&records, &wanted) {
+        let mut file = format!("mft{number}_{name}");
+        let mut again = 1;
+        while made.contains(&format!("case:{inside}/{file}")) {
+            again += 1;
+            file = format!("mft{number}-{again}_{name}");
+        }
+        std::fs::write(case.folder.join(inside).join(&file), content)?;
+        made.push(format!("case:{inside}/{file}"));
+    }
+    made.sort();
+    let command = format!("{} {} {plugin}", setup.exe.display(), args.join(" "));
+    let outcome = if code != 0 { "failed" } else if made.is_empty() { "no output" } else { "ok" };
+    record(case, tool, &setup.sha256, &command, outcome, Some(code), &started, &log.to_string_lossy())?;
+    Ok(made)
+}
+
 /// Dump something out of the case's memory image. The files are data to look at, never to run.
 /// Returns them as "case:..." paths.
 pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<String>> {
@@ -435,6 +545,12 @@ pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<S
                 return Ok(made);
             }
         }
+        if kind == "file" {
+            let made = from_mft(case, &setup, &tool, &value, &inside, &notes)?;
+            if !made.is_empty() {
+                return Ok(made);
+            }
+        }
         bail!("nothing came out: that part is not in this memory image, or antivirus removed it")
     })();
     if made.is_ok() {
@@ -472,6 +588,27 @@ mod tests {
         assert!(tool_tables(&case).unwrap().is_empty());
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_recycled_file_is_found_by_the_name_it_had() {
+        let mut info = 1u64.to_le_bytes().to_vec();
+        info.extend([0u8; 16]);
+        info.extend("C:\\Notes\\made_up.txt\0".encode_utf16().flat_map(u16::to_le_bytes));
+        let record = |name: &str, number, data: &[u8]| Resident {
+            name: Some(name.into()),
+            hex: Some(data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")),
+            number: Some(number),
+        };
+        let records = [
+            record("$IABC.txt", 1, &info),
+            record("$RABC.txt", 2, b"made up"),
+            record("$RABC.txt", 2, b"made up"),
+            record("other.txt", 3, b"no"),
+            record("made_up.txt", 4, b"again"),
+        ];
+        assert_eq!(resident_matches(&records, r"\notes\MADE_UP.txt"), [(2, b"made up".to_vec()), (4, b"again".to_vec())]);
+        assert!(resident_matches(&records, r"\elsewhere\nothing.txt").is_empty());
     }
 
     #[test]

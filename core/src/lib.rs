@@ -4,6 +4,7 @@ pub mod archive;
 pub mod bazaar;
 pub mod case;
 pub mod chain;
+pub mod clock;
 pub mod content;
 pub mod correlate;
 pub mod databases;

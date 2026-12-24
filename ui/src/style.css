@@ -160,6 +160,7 @@ details summary { cursor: pointer; margin: 4px 0; }
 .samples td { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .note button { margin-left: 8px; }
 .busy { position: sticky; bottom: -16px; align-self: stretch; margin: 0 0 -16px; padding: 8px 10px; display: flex; align-items: center; gap: 10px; background: var(--panel); border-top: 1px solid var(--line); }
+header .behind { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .busy progress { width: 260px; flex-shrink: 0; accent-color: var(--accent); }
 .busy > * { white-space: nowrap; }
 .busy .last { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }

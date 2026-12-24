@@ -4,7 +4,7 @@ use artifacthub_core::anyhow::{self, bail, Context as _};
 use artifacthub_core::added;
 use artifacthub_core::ioc;
 use artifacthub_core::files::{self, Viewer};
-use artifacthub_core::{archive, bazaar, case::Case, correlate, docs, engine, hidden, hive, ingest, memory, mhr, pcap, query, samples, scripts, stop, toolmgr, traffic, virustotal, web, zeek};
+use artifacthub_core::{archive, bazaar, case::Case, clock, correlate, docs, engine, hidden, hive, ingest, memory, mhr, pcap, query, samples, scripts, stop, toolmgr, traffic, virustotal, web, zeek};
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -228,7 +228,13 @@ async fn scan(app: State<'_, App>, handle: AppHandle, evidence: String) -> Answe
 #[tauri::command]
 async fn run(app: State<'_, App>, handle: AppHandle, evidence: String, tools: Vec<String>) -> Answer<Vec<String>> {
     job(app, move |case, viewer| {
-        let report = |m: &str| drop(handle.emit("progress", m));
+        let report = |m: &str| {
+            // The new results are on screen from here, so the old listing has to go now.
+            if m == engine::READY {
+                *lock(viewer) = Viewer::default();
+            }
+            drop(handle.emit("progress", m));
+        };
         let failed = engine::run(case, &PathBuf::from(evidence), Some(&tools), &report);
         // A new run may read different evidence; forget the old listing and copies.
         *lock(viewer) = Viewer::default();
@@ -433,6 +439,11 @@ async fn mhr_file(app: State<'_, App>, path: String) -> Answer<(String, Option<m
 #[tauri::command]
 async fn page(app: State<'_, App>, name: String, filter: query::Filter, offset: i64, limit: i64) -> Answer<query::Page> {
     with_case(app, move |case| query::page(case, &name, &filter, offset.max(0), limit.clamp(1, 5000))).await
+}
+
+#[tauri::command]
+async fn case_clock(app: State<'_, App>) -> Answer<clock::Clock> {
+    with_case(app, clock::report).await
 }
 
 #[tauri::command]
@@ -647,7 +658,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_case_folder, case_exists, add_files, open_case,cancel, scan, run, memory_plugins, case_memory, memory_run, memory_dump, case_pcap, pcap_run, zeek_run, pcap_follow, samples_list, sample_add, sample_remove,
             samples_collect, samples_export, samples_folder, page, facets, search, export, profile, programs, raw_row, script_text, set_tag,
-            timeline_overview, tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
+            timeline_overview, case_clock, tables, report, gui_tools, open_tool, file_info, file_bytes, file_text, sqlite_tables, sqlite_rows, save_copy, registry_key, registry_find,
             file_document, file_details, file_strings, archive_list, archive_open, file_inspect, file_carve,
             vt_has_key, vt_set_key, vt_forget_key, vt_pending, vt_check, vt_file,
             mb_has_key, mb_set_key, mb_forget_key, mb_file, mhr_file,

@@ -62,6 +62,8 @@ export function App() {
   // Counts openings and runs; a new number drops everything loaded before. 0: nothing to show.
   const [opened, setOpened] = useState(0);
   const openings = useRef(0);
+  // A job that still runs after its results were shown: what it says, then that it has ended.
+  const [behind, setBehind] = useState<{ line: string; done?: boolean }>();
   const [visited, setVisited] = useState(new Set<Tab>(["Case"]));
   const [error, setError] = useState("");
   const [gui, setGui] = useState<string[]>();
@@ -139,6 +141,7 @@ export function App() {
     if (openFolder && sameFolder(path, openFolder)) return;
     forgetViews();
     resetVt();
+    setBehind(undefined);
     setOpenFolder(path);
     setOpened(0);
     setJumps({});
@@ -148,8 +151,14 @@ export function App() {
     setVisited(new Set<Tab>(["Case"]));
     setTab((t) => (ALWAYS.includes(t) ? t : "Case"));
   };
+  // Reads the case again where one stands: filters and the tab stay.
+  const reload = () => {
+    setBehind(undefined);
+    setOpened(++openings.current);
+  };
   const loaded = (path: string, next: Tab = "Overview") => {
     forgetViews();
+    setBehind(undefined);
     localStorage.setItem("caseFolder", path);
     setOpenFolder(path);
     setOpened(++openings.current);
@@ -209,6 +218,9 @@ export function App() {
           ))}
         </nav>
         <span className="right">
+          {behind && (behind.done
+            ? <button className="primary" title="File checks have ended: read the case again to see them" onClick={reload}>Show file check results</button>
+            : <span className="note behind" title="Runs in the background; Cancel is on the Case screen">{behind.line}</span>)}
           <TimeControl />
           {openFolder && <span className="case" title={openFolder}>{openFolder.split(/[\\/]/).filter(Boolean).pop()}</span>}
         </span>
@@ -230,6 +242,7 @@ export function App() {
             folder={folder} setFolder={setFolder} openFolder={openFolder}
             evidence={evidence} setEvidence={setEvidence}
             onError={setError} onSwitched={switched} onOpened={loaded}
+            onBehind={(line, done) => setBehind({ line, done })}
           />
         </div>
         {pane("Overview", "", <Overview onOpen={open} onExecution={() => show("Execution")} onError={setError} />)}
