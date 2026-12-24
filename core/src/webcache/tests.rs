@@ -247,7 +247,7 @@ fn entries_of_a_database_made_by_windows() {
     for seed in 1..40usize {
         let mut bad = whole.clone();
         for at in (2 * 32768 + seed * 7..bad.len()).step_by(131 + seed) {
-            bad[at] = bad[at].wrapping_add(seed as u8 * 29);
+            bad[at] = bad[at].wrapping_add((seed as u8).wrapping_mul(29));
         }
         std::fs::write(&other, &bad).unwrap();
         let _ = entries(&other);

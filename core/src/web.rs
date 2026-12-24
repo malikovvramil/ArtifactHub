@@ -13,6 +13,7 @@ use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotec
 /// Send one request described as curl config lines. Keys go in this way, on standard input,
 /// because other programs can read a command line. Returns the status and the answer.
 pub fn curl(config: &str) -> Result<(u16, String)> {
+    crate::settings::ensure_online()?;
     let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
     let mut command = Command::new(windows.join("System32").join("curl.exe"));
     command.args(["--silent", "--show-error", "--proto", "=https", "--max-time", "60", "--write-out", "\n%{http_code}", "--config", "-"]);
@@ -89,6 +90,6 @@ pub fn forget_key(name: &str) -> Result<()> {
 }
 
 pub fn key(name: &str) -> Result<String> {
-    let sealed = std::fs::read(key_file(name)).context("enter your API key first: Files tab, Online checks")?;
+    let sealed = std::fs::read(key_file(name)).context("no API key saved for this service: enter it under API keys")?;
     Ok(String::from_utf8(protect(&sealed, true)?)?)
 }

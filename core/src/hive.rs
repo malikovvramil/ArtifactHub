@@ -1,5 +1,5 @@
-//! Read-only reader for registry hive files, showing what the file itself holds:
-//! transaction logs are not applied. Every offset comes from the evidence, so all
+//! Read-only reader for registry hive files. It shows what the file itself holds, without
+//! its transaction logs, unless `open_with_logs` is asked for. Every offset comes from the evidence, so all
 //! of them are checked and walks are bounded.
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
@@ -122,16 +122,126 @@ fn show(kind: u32, data: &[u8]) -> (String, String, String) {
     }
 }
 
+/// The checksum of transaction log entries (Marvin32, with the registry's seed).
+fn marvin32(data: &[u8]) -> u64 {
+    fn mix(lo: &mut u32, hi: &mut u32, word: u32) {
+        *lo = lo.wrapping_add(word);
+        *hi ^= *lo;
+        *lo = lo.rotate_left(20).wrapping_add(*hi);
+        *hi = hi.rotate_left(9) ^ *lo;
+        *lo = lo.rotate_left(27).wrapping_add(*hi);
+        *hi = hi.rotate_left(19);
+    }
+    let (mut lo, mut hi) = (0x7A4E_55C5u32, 0x82EF_4D88u32);
+    let words = data.chunks_exact(4);
+    let rest = words.remainder();
+    for word in words {
+        mix(&mut lo, &mut hi, u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+    }
+    let last = rest.iter().rev().fold(0x80u32, |word, b| word << 8 | u32::from(*b));
+    mix(&mut lo, &mut hi, last);
+    mix(&mut lo, &mut hi, 0);
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+/// The sound entries of one log, in order, with their sequence numbers.
+fn log_entries(log: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut found: Vec<(u32, &[u8])> = Vec::new();
+    let mut at = 512;
+    while log.starts_with(b"regf") {
+        let Some(size) = u32_at(log, at + 4).map(|s| s as usize).filter(|s| *s >= 512 && s % 512 == 0) else { break };
+        let Some(entry) = at.checked_add(size).and_then(|end| log.get(at..end)) else { break };
+        let Some(number) = u32_at(entry, 12) else { break };
+        let sum = |from: usize| entry.get(from..from + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+        if !entry.starts_with(b"HvLE")
+            || found.last().is_some_and(|(n, _)| n.wrapping_add(1) != number)
+            || sum(24) != Some(marvin32(&entry[40..]))
+            || sum(32) != Some(marvin32(&entry[..32]))
+        {
+            break;
+        }
+        found.push((number, entry));
+        at += size;
+    }
+    found
+}
+
+/// Copy the pages of one log entry over the hive. None, and nothing more, when it is damaged.
+fn apply(data: &mut Vec<u8>, entry: &[u8]) -> Option<()> {
+    let bins = u32_at(entry, 16)? as usize;
+    let count = u32_at(entry, 20)? as usize;
+    if bins as u64 > MAX_SIZE {
+        return None;
+    }
+    let mut from = count.checked_mul(8)?.checked_add(40)?;
+    let mut pages = Vec::new();
+    for i in 0..count {
+        let to = u32_at(entry, 40 + i * 8)? as usize;
+        let size = u32_at(entry, 44 + i * 8)? as usize;
+        let page = entry.get(from..from.checked_add(size)?)?;
+        if to.checked_add(size)? > bins {
+            return None;
+        }
+        pages.push((BINS + to, page));
+        from += size;
+    }
+    if data.len() < BINS + bins {
+        data.resize(BINS + bins, 0);
+    }
+    for (to, page) in pages {
+        data[to..to + page.len()].copy_from_slice(page);
+    }
+    Some(())
+}
+
+/// Replay the logs onto a hive: entries from its second sequence number on, without gaps.
+fn replay(data: &mut Vec<u8>, logs: &[Vec<u8>]) {
+    let Some(written) = u32_at(data, 8) else { return };
+    let mut entries: Vec<(u32, &[u8])> = logs.iter().flat_map(|log| log_entries(log)).filter(|e| e.0 >= written).collect();
+    entries.sort_by_key(|e| e.0);
+    entries.dedup_by_key(|e| e.0);
+    let mut next = None;
+    for (number, entry) in entries {
+        if next.is_some_and(|n| n != number) || apply(data, entry).is_none() {
+            break;
+        }
+        next = number.checked_add(1);
+    }
+}
+
 impl Hive {
     pub fn open(path: &Path) -> Result<Hive> {
         if std::fs::metadata(path)?.len() > MAX_SIZE {
             bail!("the hive is too large");
         }
-        let data = std::fs::read(path)?;
+        Hive::from_bytes(std::fs::read(path)?)
+    }
+
+    /// A hive read into memory rather than from a file of its own.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Hive> {
         if !data.starts_with(b"regf") || data.len() < BINS + 32 {
             bail!("not a registry hive");
         }
         Ok(Hive { data })
+    }
+
+    /// Like `open`, then bring a hive that was caught mid-write up to date, in memory, from
+    /// the transaction logs beside it (the log format of Windows 8.1 on).
+    pub fn open_with_logs(path: &Path) -> Result<Hive> {
+        let mut hive = Hive::open(path)?;
+        if hive.dirty() {
+            let logs: Vec<Vec<u8>> = [".LOG1", ".LOG2"]
+                .iter()
+                .filter_map(|end| {
+                    let mut name = path.as_os_str().to_owned();
+                    name.push(end);
+                    let log = std::path::PathBuf::from(name);
+                    (std::fs::metadata(&log).ok()?.len() <= MAX_SIZE).then(|| std::fs::read(log).ok())?
+                })
+                .collect();
+            replay(&mut hive.data, &logs);
+        }
+        Ok(hive)
     }
 
     pub fn dirty(&self) -> bool {
@@ -237,8 +347,29 @@ impl Hive {
         u32_at(&self.data, 0x24)
     }
 
-    /// `path` is below the root, separated by "\"; empty means the root itself.
-    pub fn key(&self, path: &str) -> Result<Key> {
+    /// The class name of a key, where Windows hides the pieces of the boot key.
+    pub fn class(&self, path: &str) -> Result<String> {
+        let (offset, _) = self.locate(path)?;
+        let key = self.key_cell(offset).ok_or_else(|| anyhow!("damaged key"))?;
+        let length = usize::from(u16_at(key, 0x4A).unwrap_or(0));
+        let text = u32_at(key, 0x30).filter(|_| length > 0).and_then(|at| self.cell(at)?.get(..length));
+        Ok(utf16(text.ok_or_else(|| anyhow!("{path} has no class name"))?))
+    }
+
+    /// The bytes of one value as stored; an empty name means the key's unnamed value.
+    pub fn raw(&self, path: &str, value: &str) -> Result<Vec<u8>> {
+        let (offset, _) = self.locate(path)?;
+        let key = self.key_cell(offset).ok_or_else(|| anyhow!("damaged key"))?;
+        let wanted = if value.is_empty() { "(default)" } else { value };
+        self.value_cells(key)
+            .into_iter()
+            .find(|v| self.value_name(v).is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
+            .and_then(|v| self.value_data(v))
+            .ok_or_else(|| anyhow!("{path} has no value {wanted}"))
+    }
+
+    /// Where a key is, and its path as the hive spells it.
+    fn locate(&self, path: &str) -> Result<(u32, Vec<String>)> {
         let mut offset = self.root().ok_or_else(|| anyhow!("no root key"))?;
         let mut walked = Vec::new();
         for wanted in path.split('\\').filter(|p| !p.is_empty()) {
@@ -252,6 +383,12 @@ impl Hive {
             walked.push(name);
             offset = next;
         }
+        Ok((offset, walked))
+    }
+
+    /// `path` is below the root, separated by "\"; empty means the root itself.
+    pub fn key(&self, path: &str) -> Result<Key> {
+        let (offset, walked) = self.locate(path)?;
         let key = self.key_cell(offset).ok_or_else(|| anyhow!("damaged key"))?;
         let written = key.get(4..12).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
         let mut subkeys: Vec<String> = self.subkeys(key).into_iter().map(|(n, _)| n).collect();
@@ -373,6 +510,40 @@ mod tests {
             let hive = Hive { data: bad };
             let _ = (hive.key(""), hive.find("root"));
         }
+    }
+
+    #[test]
+    fn a_transaction_log_is_replayed() {
+        let entry = |number: u32, byte: u8| {
+            let mut e = vec![0u8; 512];
+            e[..4].copy_from_slice(b"HvLE");
+            for (at, v) in [(4, 512u32), (12, number), (16, 0x1000), (20, 1), (40, 8), (44, 4)] {
+                e[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            e[48..52].fill(byte);
+            let body = marvin32(&e[40..]);
+            e[24..32].copy_from_slice(&body.to_le_bytes());
+            let head = marvin32(&e[..32]);
+            e[32..40].copy_from_slice(&head.to_le_bytes());
+            e
+        };
+        let log = |entries: &[Vec<u8>]| {
+            let mut log = vec![0u8; 512];
+            log[..4].copy_from_slice(b"regf");
+            log.extend(entries.concat());
+            log
+        };
+        // Made the same way by a second implementation that agrees with real logs.
+        assert_eq!(marvin32(b"made-up test data"), 0x005d_038d_61d3_841c);
+        let mut hive = vec![0u8; BINS];
+        hive[8] = 5;
+        // Entry 4 is already in the hive, 8 comes after a gap.
+        replay(&mut hive, &[log(&[entry(6, 2)]), log(&[entry(4, 9), entry(5, 1)]), log(&[entry(8, 7)])]);
+        assert_eq!(hive[BINS + 8..BINS + 12], [2; 4]);
+        let mut torn = entry(5, 3);
+        torn[50] ^= 1;
+        replay(&mut hive, &[log(&[torn])]);
+        assert_eq!(hive[BINS + 8], 2);
     }
 
     #[test]

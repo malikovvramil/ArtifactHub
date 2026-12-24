@@ -6,11 +6,6 @@ use anyhow::Result;
 use duckdb::{params, params_from_iter};
 use regex::{Regex, RegexBuilder};
 use std::path::Path;
-use std::sync::Mutex;
-
-/// Set from the moment the timeline is emptied; the app clears it when the job ends. Event ids
-/// change with a rebuild, so a tag placed by an id read earlier could land on another event.
-pub static REBUILDING: Mutex<bool> = Mutex::new(false);
 
 pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -18,17 +13,19 @@ pub fn quote(name: &str) -> String {
 
 pub fn columns(case: &Case, table: &str) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ? AND table_catalog = current_database() ORDER BY ordinal_position",
     )?;
     let rows = stmt.query_map(params![table], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Tables created from tool output (everything except the fixed schema).
+/// Tables created from tool output (everything except the fixed schema and the app's own, which a
+/// new run leaves alone). Only the open database's:
+/// other computers' can be attached beside it for a moment (computers.rs).
 pub fn tool_tables(case: &Case) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
-        "SELECT table_name FROM information_schema.tables WHERE table_name NOT IN \
-         ('info','files','extracted','jobs','outputs','events','tags','kept_tags','samples','indicators') ORDER BY 1",
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = current_database() AND table_name NOT IN \
+         ('info','files','extracted','jobs','outputs','events','tags','kept_tags','samples','indicators','ti_results') ORDER BY 1",
     )?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -275,7 +272,7 @@ fn template(text: &str, known: &[String], values: &mut Vec<String>) -> String {
 /// Empty the timeline, setting tags aside, before the tables behind it are replaced: an event
 /// must never point at a row that is no longer the one it was made from.
 pub fn clear_events(case: &Case) -> Result<()> {
-    *REBUILDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    crate::gate::set_incomplete(&case.folder, true);
     // Event ids change on every run, so remember tags by what the event says.
     // If a run is interrupted, tags stay in kept_tags and are restored by the next one.
     case.db.execute_batch(
@@ -290,7 +287,13 @@ pub fn clear_events(case: &Case) -> Result<()> {
 
 pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
     clear_events(case)?;
-    case.db.execute_batch("CREATE OR REPLACE SEQUENCE event_id;")?;
+    // An id is never used again, so a row still on a screen can not be taken for another event.
+    let used: i64 = case.db.query_row(
+        "SELECT coalesce(max(try_cast(value AS BIGINT)), 0) FROM info WHERE key = 'last_event_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    case.db.execute_batch(&format!("CREATE OR REPLACE SEQUENCE event_id START {}", used + 1))?;
     for tool in tools {
         for output in &tool.outputs {
             let known = columns(case, &output.table)?;
@@ -324,6 +327,9 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
     // Stored in time order so that time filters can skip whole blocks.
     case.db.execute_batch("CREATE OR REPLACE TABLE events AS SELECT * FROM events ORDER BY ts_utc, id")?;
     restore_tags(case)?;
+    let last: i64 = case.db.query_row("SELECT coalesce(max(id), ?) FROM events", params![used], |r| r.get(0))?;
+    case.set("last_event_id", &last.to_string())?;
+    crate::gate::set_incomplete(&case.folder, false);
     Ok(())
 }
 

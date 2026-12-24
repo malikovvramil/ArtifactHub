@@ -92,8 +92,11 @@ export function useLayout(name: string) {
 
 export type Layout = ReturnType<typeof useLayout>;
 
-const sized = (width?: number): CSSProperties | undefined =>
-  width ? { width, minWidth: width, maxWidth: width } : undefined;
+/** A column of class "when" (times) takes a set width but is never narrower than its values. */
+const whole = (className?: string) => className === "when";
+
+const sized = (width?: number, className?: string): CSSProperties | undefined =>
+  width ? { width, minWidth: width, maxWidth: whole(className) ? undefined : width } : undefined;
 
 const join = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ") || undefined;
 
@@ -184,7 +187,7 @@ export function DataTable<R>({ columns, rows, name = "", layout: given, row, row
         // Straight to the cells: rendering thousands of rows for every pixel would lag.
         for (const line of table.current?.rows ?? []) {
           const cell = line.cells[th.cellIndex];
-          if (cell) Object.assign(cell.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` });
+          if (cell) Object.assign(cell.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: whole(th.dataset.kind) ? "" : `${width}px` });
         }
       },
       () => moved && layout.resize({ [id]: width }),
@@ -220,7 +223,7 @@ export function DataTable<R>({ columns, rows, name = "", layout: given, row, row
         <thead>
           <tr>
             {shown.map((c) => (
-              <th key={c.id} {...c.th} data-col={c.id} style={sized(layout.widths[c.id])}
+              <th key={c.id} {...c.th} data-col={c.id} data-kind={c.className} style={sized(layout.widths[c.id], c.className)}
                 className={join(c.className, drop?.id === c.id && (drop.after ? "drop-after" : "drop-before"))}
                 onPointerDown={drag(c.id)}
                 onClickCapture={(e) => {
@@ -255,7 +258,7 @@ export function DataTable<R>({ columns, rows, name = "", layout: given, row, row
                 const props = c.td?.(r, i);
                 return (
                   <td key={c.id} {...props} className={join(c.className, props?.className)}
-                    style={{ ...props?.style, ...sized(layout.widths[c.id]) }}>
+                    style={{ ...props?.style, ...sized(layout.widths[c.id], c.className) }}>
                     {c.cell(r, i)}
                   </td>
                 );

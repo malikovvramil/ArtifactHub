@@ -154,8 +154,31 @@ files.
 | MalwareBazaar (abuse.ch) | yours, free | tick it in the Case tab | not-for-profit |
 | Team Cymru Malware Hash Registry | none | tick it in the Case tab | non-commercial; query is not encrypted |
 
-Keys are kept encrypted for your Windows account in `vt.key` and `mb.key`, which
-Git ignores. A file a service detects or lists is never hidden as known-good
-once that result is in the case.
+Keys are entered under "API keys" and kept encrypted for your Windows account in
+`vt.key`, `mb.key` and `abuseipdb.key`, which Git ignores. A file a service
+detects or lists is never hidden as known-good once that result is in the case.
 
 A listed hash means the file is known, not that it is safe.
+
+## Reputation of addresses, domains, URLs and hashes
+
+In the Indicators tab, "Check reputation" asks about the ticked rows, or all
+that are listed, after showing how many requests go where. In any data table,
+right-click a value and choose "Check reputation" for that one.
+
+| Service | Takes | Key | Limit and terms |
+|---|---|---|---|
+| VirusTotal | IP, domain, URL, hash | yours | free: 4 a minute, 500 a day; not for business work |
+| AbuseIPDB | IP | yours, free at abuseipdb.com | 1,000 a day |
+| ThreatFox (abuse.ch) | IP, domain, URL, hash | the MalwareBazaar one | fair use; not for commercial use |
+
+Nothing is sent until you click, and only the value itself. Never sent: private
+and reserved addresses, internal names (no dot, `.local`, `.lan`, `.corp` and
+the like) and names holding the case's own computer, domain or user names as far
+as the case knows them. A URL goes without user info, query string and fragment;
+only web and FTP URLs go at all. An address counts as listed by ThreatFox when
+it is listed alone or with any port.
+
+The answers are kept in the case (table "Reputation checks"), survive a new disk
+run and are not asked again unless you choose "Ask again". "No detections" or
+"not listed" does not mean safe.

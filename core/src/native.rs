@@ -25,6 +25,9 @@ pub fn parse(id: &str, input: &Path, out: &Path) -> Result<()> {
     match id {
         "skype" => crate::skype::parse(input, out),
         "outlook" => crate::outlook::parse(input, out),
+        "ntds" => crate::ntds::parse(input, out),
+        "sam" => crate::sam::parse(input, out),
+        "resident" => crate::resident::parse(input, out),
         _ => bail!("no built-in parser for {id}: {}", input.display()),
     }
 }

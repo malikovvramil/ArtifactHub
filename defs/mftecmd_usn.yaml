@@ -1,0 +1,14 @@
+# The change journal of NTFS: what was created, renamed, moved and deleted, and when. The $MFT is
+# given too, so that each entry says which folder the file was in.
+id: mftecmd_usn
+name: MFTECmd (USN journal)
+exe: MFTECmd.exe
+select: ['(^|/)\$Extend/\$UsnJrnl[:_]\$J$']
+also: ['(^|/)\$MFT$']
+mode: file
+args: ["-f", "{input}", "-m", "{input_dir}/../$MFT", "--csv", "{out}", "--csvf", "usn.csv"]
+outputs:
+  - match: '^usn\.csv$'
+    table: mftecmd_usn
+    events:
+      - {time: UpdateTimestamp, type: "File journal", path: Name, description: "{UpdateReasons}: {ParentPath}\\{Name}"}

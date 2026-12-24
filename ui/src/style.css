@@ -160,9 +160,12 @@ details summary { cursor: pointer; margin: 4px 0; }
 .samples td { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .note button { margin-left: 8px; }
 .busy { position: sticky; bottom: -16px; align-self: stretch; margin: 0 0 -16px; padding: 8px 10px; display: flex; align-items: center; gap: 10px; background: var(--panel); border-top: 1px solid var(--line); }
-header .behind { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .busy progress { width: 260px; flex-shrink: 0; accent-color: var(--accent); }
 .busy > * { white-space: nowrap; }
+.passwords .row { align-items: center; flex-wrap: wrap; }
+.passwords .row + .row { margin-top: 6px; }
+.passwords .busy { position: static; margin: 6px 0 0; }
+.passwords .error { border: 0; padding: 0 10px; }
 .busy .last { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
 .samples td.sha { max-width: 260px; white-space: normal; word-break: break-all; }
 /* "Fit" measures the whole hash on one line. */

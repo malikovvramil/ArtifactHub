@@ -2,7 +2,7 @@
 //! up to 1000 hashes per connection, free for non-commercial use. The query is plain text.
 //! https://hash.cymru.com/docs_whois
 use crate::evidence::{unix_time, Item, Source};
-use crate::{ingest, native, stop, web};
+use crate::{ingest, native, stop};
 use anyhow::{bail, Context, Result};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap};
@@ -28,9 +28,8 @@ pub struct Asked {
     pub detected: usize,
 }
 
-/// Ask about one file on disk; returns its SHA-1 with the answer.
-pub fn file(path: &Path) -> Result<(String, Option<Seen>)> {
-    let sha1 = web::file_hash::<Sha1>(path)?;
+/// Ask about one file by its SHA-1; returns the SHA-1 with the answer.
+pub fn one(sha1: String) -> Result<(String, Option<Seen>)> {
     let found = ask(&[sha1.as_str()])?;
     let seen = *found.get(&sha1).context("hash.cymru.com did not answer for this file")?;
     Ok((sha1, seen))
@@ -41,6 +40,7 @@ pub fn ask(hashes: &[&str]) -> Result<HashMap<String, Option<Seen>>> {
     if hashes.iter().any(|h| h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
         bail!("not a SHA-1 value");
     }
+    crate::settings::ensure_online()?;
     let address = HOST.to_socket_addrs().context("hash.cymru.com was not found")?.next().context("hash.cymru.com has no address")?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(15)).context("hash.cymru.com could not be reached")?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;

@@ -1,10 +1,11 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Condition, type Filter, type Group, type Rule } from "./api";
-import { OpenFile } from "./context";
+import { ALL_EVENTS, api, type Computer, type Condition, type Filter, type Group, type Rule } from "./api";
+import { Computers, OpenFile } from "./context";
 import { DataView } from "./DataView";
 import { Fields } from "./Detail";
 import { EMPTY } from "./FilterBar";
 import { type MenuEntry } from "./Menu";
+import { span, utc } from "./Overview";
 import { filePath } from "./trace";
 import "./timeline.css";
 
@@ -59,6 +60,8 @@ const kept = (p: Part) => EITHER([test("artifact", "is not")(p.artifact), BOTH(p
 
 // Kept while the app runs, so a jump from another tab does not switch them off.
 let lastNoise: string[] = [];
+// Whether all computers were shown last.
+let lastAll = false;
 
 // ---------- row colours ----------
 // Event numbers repeat between logs, so each one counts only in its own channel.
@@ -113,6 +116,32 @@ const LEGEND = [
 type Row = Record<string, string>;
 type Picked = { row: Row; marked: Row[]; set: (f: Filter) => void; reload: () => void };
 
+// ---------- all computers ----------
+/** What the computer's own case says about its clock, for the tooltip of the combined view. */
+const zoneOf = ({ name, clock }: Computer) =>
+  `${name}: ${clock?.zone || "time zone not read"}${clock && clock.offset !== null ? ` (${utc(clock.offset)})` : ""}${
+    clock?.capture ? "" : ", clock not checked against a capture"}`;
+
+/** Times are shown as each computer recorded them; a clock known to be off is said so. */
+function ClockNotes({ computers }: { computers: Computer[] }) {
+  // Two minutes either way is an ordinary clock, as on the Overview.
+  const wrong = computers.filter((c) => c.clock?.capture && Math.abs(c.clock.capture.minutes) > 2);
+  return (
+    <>
+      <p className="note full" title={computers.map(zoneOf).join("\n")}>
+        All computers, each time as that computer recorded it; none is shifted. A tag is saved with the row's own computer.
+        Hover for their time zones.
+      </p>
+      {wrong.map(({ name, clock }) => (
+        <p key={name} className="error full" role="alert">
+          {name}: its clock does not agree with the network capture. Its times are {span(clock!.capture!.minutes)}{" "}
+          {clock!.capture!.minutes > 0 ? "ahead of" : "behind"} the capture's and are not corrected here.
+        </p>
+      ))}
+    </>
+  );
+}
+
 /** The value all rows share, or "" when they differ. */
 const shared = (rows: Row[], column: string) => (rows.every((r) => r[column] === rows[0][column]) ? rows[0][column] : "");
 
@@ -127,6 +156,21 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   const [saved, setSaved] = useState("");
   const [colour, setColour] = useState(() => localStorage.getItem("colourRows") === "on");
   const openFile = useContext(OpenFile);
+  const computers = useContext(Computers);
+  const many = computers.list.length > 1;
+  // A jump from elsewhere is about the open computer.
+  const [wantAll, setWantAll] = useState(() => !initial && lastAll);
+  const all = many && wantAll;
+  const source = all ? ALL_EVENTS : "events";
+  const computerOf = (row: Row) => computers.list.find((c) => c.name === row.computer);
+  /** The computer to ask about a row, when not the open one. A row whose computer is not in the
+   *  list is refused rather than taken for the open one's. */
+  const folderOf = (row: Row) => {
+    if (!row.computer) return undefined;
+    const found = computerOf(row);
+    if (!found) throw new Error("the computers of this case have changed: open the case again");
+    return found.current ? undefined : found.folder;
+  };
   const latest = useRef(0);
   // The table clears its selection whenever it loads again; after the panel's own buttons it stays.
   const stay = useRef(false);
@@ -140,19 +184,19 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
     return rules.length ? rules : undefined;
   }, [noise]);
   const toggle = (next: string[]) => setNoise((lastNoise = next));
-  const keyOf = (list: typeof NOISE) => list.map((n) => n.id).join();
+  const keyOf = (list: typeof NOISE) => `${source}:${list.map((n) => n.id).join()}`;
   /** How many events in the whole timeline these categories hide together. */
   const count = (list: typeof NOISE) => {
     const key = keyOf(list);
     if (!list.length || asked.current.has(key)) return;
     asked.current.add(key);
-    api.page("events", { ...EMPTY, rule: EITHER(list.flatMap((n) => n.parts.map(hidden))) }, 0, 1).then(
+    api.page(source, { ...EMPTY, rule: EITHER(list.flatMap((n) => n.parts.map(hidden))) }, 0, 1).then(
       (p) => setCounts((c) => ({ ...c, [key]: p.total })),
       (e) => { asked.current.delete(key); onError(String(e)); },
     );
   };
-  useEffect(() => count(on), [noise]);
-  const number = (key: string) => (key in counts ? counts[key].toLocaleString() : "…");
+  useEffect(() => count(on), [noise, source]);
+  const number = (list: typeof NOISE) => (keyOf(list) in counts ? counts[keyOf(list)].toLocaleString() : "…");
 
   const select = (row: Row, set: Picked["set"], reload: Picked["reload"], marked: Row[]) => {
     const rows = marked.length ? marked : [row];
@@ -165,7 +209,12 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
     // The fields of the row picked before must not sit under this one, nor arrive late.
     const id = ++latest.current;
     setRaw([]);
-    if (one) api.rawRow(Number(one.id)).then((r) => id === latest.current && setRaw(r), (e) => onError(String(e)));
+    if (!one) return;
+    try {
+      api.rawRow(Number(one.id), folderOf(one)).then((r) => id === latest.current && setRaw(r), (e) => onError(String(e)));
+    } catch (e) {
+      onError(String(e));
+    }
   };
 
   const save = async () => {
@@ -173,7 +222,7 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
     setSaving(true);
     try {
       for (const row of picked.marked)
-        await api.setTag(Number(row.id), edited.tag ? tag : row.tag, edited.note ? note : row.note);
+        await api.setTag(Number(row.id), edited.tag ? tag : row.tag, edited.note ? note : row.note, folderOf(row));
       // Several rows lose their marks on screen, so their panel closes with them.
       stay.current = picked.marked.length === 1;
       picked.reload();
@@ -205,9 +254,13 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
       .finally(() => setExporting(false));
   };
   const several = picked && picked.marked.length > 1 ? picked.marked : undefined;
+  // A row of another computer: its files are only reached once that computer is open.
+  const other = picked && !several ? computerOf(picked.row) : undefined;
+  const elsewhere = other && !other.current ? other : undefined;
   // The row's own path column is not shown in the table, so offer it here. An event's path is its
   // log channel, not a file.
   const open = picked && picked.row.artifact !== "EvtxECmd" ? filePath("path", picked.row.path) : null;
+  // The same file name is worth looking for on every computer; the file itself is on one.
   const file = open?.split(/[\\/]/).pop();
 
   const viewItems: MenuEntry[] = [
@@ -220,14 +273,14 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
     },
     {
       label: "Hide noise",
-      note: on.length ? number(keyOf(on)) : undefined,
+      note: on.length ? number(on) : undefined,
       title: "Leaves everyday events out of this view and of Export CSV. Nothing is deleted.",
       items: [
         ...NOISE.map((n) => ({
           label: n.label,
           checked: noise.includes(n.id),
           keepOpen: true,
-          note: number(n.id),
+          note: number([n]),
           title: `Hides ${n.what}. The number is events in the whole timeline. Nothing is deleted.`,
           run: () => toggle(noise.includes(n.id) ? noise.filter((i) => i !== n.id) : [...noise, n.id]),
         })),
@@ -240,9 +293,10 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
   // Outside the menus, so that what is hidden and what was saved stay in sight.
   const notice = (
     <>
+      {all && <ClockNotes computers={computers.list} />}
       {on.length > 0 && (
         <p className="note full" role="status" title={`Hidden: ${on.map((n) => n.what).join("; ")}. Nothing is deleted.`}>
-          {number(keyOf(on))} noise events hidden (counted over the whole timeline) ·{" "}
+          {number(on)} noise events hidden (counted over the whole timeline) ·{" "}
           <button type="button" className="name-link" onClick={() => toggle([])}>show</button>
         </p>
       )}
@@ -269,10 +323,17 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
 
   return (
     <section className="split">
-      <DataView source="events" initial={initial} hide={["id", "path", "note"]} onError={onError} onSelect={select}
+      <DataView source={source} initial={initial} hide={["id", "path", "note"]} onError={onError} onSelect={select}
         onDeselect={deselect} rowClass={colour ? kindClass : undefined} minimap={LEGEND} extra={extra} notice={notice}
         viewItems={viewItems} onViewClick={() => NOISE.forEach((n) => count([n]))}
-        exportItems={[{ label: "Export tagged", disabled: exporting, run: report }]} />
+        // The report is of one computer, so it is not offered over all of them.
+        exportItems={all ? [] : [{ label: "Export tagged", disabled: exporting, run: report }]}
+        toolbar={many && (
+          <label className="check" title="Every computer's events in one list, by the time each one recorded">
+            <input type="checkbox" checked={all} onChange={(e) => { setPicked(undefined); setWantAll((lastAll = e.target.checked)); }} />
+            All computers
+          </label>
+        )} />
       {picked && (
         <aside>
           {several ? (
@@ -285,12 +346,26 @@ export function Timeline({ initial, onError }: { initial?: Partial<Filter>; onEr
             </>
           ) : (
             <>
+              {all && (
+                <div className="row tl-marked">
+                  <strong>{picked.row.computer}</strong>
+                  {elsewhere && (
+                    <button title="Switch to this computer and show its timeline around this moment"
+                      onClick={() => computers.open(elsewhere.folder, {
+                        source: "events",
+                        initial: picked.row.ts_utc ? { from: shift(picked.row.ts_utc, -5), to: shift(picked.row.ts_utc, 5) } : {},
+                      })}>
+                      Open this computer
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="row">
                 <button disabled={!picked.row.ts_utc} onClick={() => around(picked.row.ts_utc)}>
                   ±5 minutes
                 </button>
                 {file && <button onClick={() => only("", "contains", file)}>Same file</button>}
-                {open && <button onClick={() => openFile(open)}>Open file</button>}
+                {open && !elsewhere && <button onClick={() => openFile(open)}>Open file</button>}
                 <button onClick={() => setPicked(undefined)}>Close</button>
               </div>
               {tagging}

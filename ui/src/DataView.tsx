@@ -1,18 +1,21 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import { api, type DumpKind, type Filter, type Page, type Rule } from "./api";
-import { Around, DecodeValue, FollowStream, OpenFile, SearchEverywhere, Trace, ViewText } from "./context";
+import { ALL_EVENTS, api, type DumpKind, type Filter, type Page, type Rule } from "./api";
+import { Around, Computers, DecodeValue, FollowStream, OpenFile, SearchEverywhere, Trace, ViewText } from "./context";
 import { isLocalColumn, isTime, markUtc, useTime } from "./time";
 import { filePath, traceAs } from "./trace";
 import { Detail } from "./Detail";
 import { EMPTY, FilterBar } from "./FilterBar";
 import { addKnown, knownRules, setKnown, useKnown } from "./known";
 import { useVt } from "./vt";
+import { checkOne, indicatorIn, useTiVersion } from "./ti";
+import { ReputationPanel } from "./Reputation";
 import { Online } from "./Online";
 import { follows } from "./StreamView";
 import { readable, scriptOf, SCRIPTS } from "./ScriptView";
 import { Minimap, SLICES } from "./Minimap";
 import { arrange, DataTable, Layer, useLayout, type Column } from "./DataTable";
 import { Menu, MenuButton, type MenuEntry } from "./Menu";
+import { HASH_TABLES, PasswordCheck, useChecked } from "./Passwords";
 
 const SIZES = [100, 200, 500, 1000, 5000];
 /** How far to each side "Surrounding events" looks, in seconds. */
@@ -102,19 +105,33 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const followStream = useContext(FollowStream);
   const view = useContext(ViewText);
   const around = useContext(Around);
+  const computers = useContext(Computers);
+  const combined = source === ALL_EVENTS;
   const time = useTime();
   const known = useKnown();
   // These are always shown whole (see known.rs), so nothing offers to hide in them.
-  const judged = !/^(jobs$|hidden_content$|file_hashes$|online_hashes$|virustotal$|mhr_hashes$|bazaar_hashes$|lecmd|jlecmd|pcap_info$|pcap_processes$|pcap_files$|pcap_hosts$|pcap_credentials$|pcap_certificates$|pcap_notices$)/.test(source);
+  const judged = !combined && !/^(jobs$|hidden_content$|file_hashes$|online_hashes$|virustotal$|ti_results$|mhr_hashes$|bazaar_hashes$|lecmd|jlecmd|pcap_info$|pcap_processes$|pcap_files$|pcap_hosts$|pcap_credentials$|pcap_certificates$|pcap_notices$|pcap_talkers$|sigma_hits$|yara_hits$)/.test(source);
   const [online, setOnline] = useState<{ file?: string }>();
   const answered = useVt().done;
   // New answers change what this table holds.
-  const fed = source === "virustotal" ? answered : 0;
+  const kept = useTiVersion();
+  const fed = source === "virustotal" ? answered : source === "ti_results" ? kept : 0;
+  // The reputation panel, about one value.
+  const [look, setLook] = useState<number>();
+  // So does the end of a password check.
+  const hashes = HASH_TABLES.includes(source);
+  const checked = useChecked();
+  const cracked = hashes ? checked : 0;
   const [listed, setListed] = useState<string>();
-  const [applied, setApplied] = useState({ extra, known });
+  const [applied, setApplied] = useState({ source, extra, known });
   // Other rows are hidden now, so the page, counts and export note no longer hold.
-  if (applied.extra !== extra || applied.known !== known) {
-    setApplied({ extra, known });
+  if (applied.source !== source || applied.extra !== extra || applied.known !== known) {
+    // The rows of another list must not be taken for this one's while it loads.
+    if (applied.source !== source) {
+      setData(null);
+      setMarks(NONE);
+    }
+    setApplied({ source, extra, known });
     setListed(undefined);
     setOffset(0);
     setFacets(undefined);
@@ -174,7 +191,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       current = false;
       clearTimeout(timer);
     };
-  }, [source, filter, extra, known, offset, size, version, fed]);
+  }, [source, filter, extra, known, offset, size, version, fed, cracked]);
 
   // Esc closes what is open; Ctrl+F goes to the search box of the view on screen.
   useEffect(() => {
@@ -189,6 +206,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         setListed(undefined);
         clearMarks();
         setOnline(undefined);
+        setLook(undefined);
       } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         root.current.querySelector<HTMLInputElement>(".search")?.focus();
@@ -213,6 +231,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
     setListed(undefined);
     setFacets(undefined);
     setOnline(undefined);
+    setLook(undefined);
   };
   const showValues = (column: string) => {
     closePanels();
@@ -329,6 +348,13 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   const cut = (column: string) =>
     (source === SCRIPTS && column === "Script") || ((source === "content" || source === "added_files" || source === "database_rows") && column === "text");
 
+  /** Only the time range around a UTC time, and how far to each side. */
+  const rangeAround = (utc: string, seconds: number): Filter => {
+    const at = Date.parse(utc.slice(0, 19).replace(" ", "T") + "Z");
+    const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+    return { ...EMPTY, from: stamp(at - seconds * 1000), to: stamp(at + seconds * 1000) };
+  };
+
   const openMenu = (x: number, y: number, column: string, row: (string | null)[]) => {
     if (!data) return;
     const value = cut(column) ? "" : row[data.columns.indexOf(column)] ?? "";
@@ -338,11 +364,18 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   // Menu leaves out submenus with nothing in them.
   const cellMenu = ({ column, value, file, row }: Clicked): MenuEntry[] => {
     const whole = !cut(column);
-    const traced = traceAs(column, value);
+    // A row of another computer: what looks into the open one's files is not offered for it.
+    const elsewhere = combined && !computers.list.find((c) => c.name === row.computer)?.current;
+    const traced = elsewhere ? null : traceAs(column, value);
     const shownValue = time.show(value, column);
     const pcap = source.startsWith("pcap_");
     const wireshark = pcap ? row.WiresharkFilter : undefined;
     const script = source === SCRIPTS ? scriptOf(row) : undefined;
+    const sha = Object.entries(row).find(([name, v]) => /^sha_?256$/i.test(name) && /^[0-9a-f]{64}$/i.test(v ?? ""))?.[1];
+    // An address, domain, URL or hash in the cell itself; else the row's or the file's hash.
+    const found = indicatorIn(value);
+    const onVirusTotal = found ? () => api.tiOpen("vt", found.kind, found.value)
+      : sha ? () => api.vtOpen(sha) : file && !elsewhere ? () => api.vtOpenFile(file) : undefined;
     // The time in the clicked cell, or else the row's first.
     const moment = [column, ...(data?.columns ?? [])].filter((c) => !isLocalColumn(c)).map((c) => row[c]).find((v) => v && isTime(v));
     const copy = (text: string) => void navigator.clipboard.writeText(text);
@@ -357,13 +390,19 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
         value !== "" && { label: "Find everywhere", run: () => search(value) },
         traced && { label: "Trace across all tools", run: () => trace(traced.kind, traced.value) },
         value !== "" && { label: "Decode", run: () => decode(markUtc(value, column)) },
+        !!found && { label: "Check reputation", title: "Sends only this value to the services you have a key for",
+          run: () => { closePanels(); clearMarks(); setLook(checkOne(found)); } },
+        !!onVirusTotal && { label: "Open on VirusTotal", title: found ? "Opens in your browser" : "Opens in your browser with the file's hash only",
+          run: () => void onVirusTotal().catch((e) => onError(String(e))) },
+        found?.kind === "ip" && { label: "Open on AbuseIPDB", title: "Opens in your browser",
+          run: () => void api.tiOpen("abuseipdb", found.kind, found.value).catch((e) => onError(String(e))) },
       ] },
       { label: "Copy", items: [
         value !== "" && { label: "Value", run: () => copy(shownValue) },
         value !== "" && shownValue !== value && { label: "Original UTC value", run: () => copy(value) },
         !!wireshark && { label: "Wireshark filter", run: () => copy(wireshark) },
       ] },
-      !!file && { label: "File", items: [
+      !!file && !elsewhere && { label: "File", items: [
         { label: "Open", run: () => openFile(file) },
         { label: "Check online", title: "Sends the file's hash only", run: () => { closePanels(); setOnline({ file }); } },
         { label: "Add to Samples", run: () => keepSample(file) },
@@ -372,7 +411,9 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       { label: "Dump from memory", items: dumps(row).map(([label, kind, what]) => ({ label, run: () => dump(kind, what) })) },
       { label: "Follow stream", items: (pcap ? follows(row) : []).map(([label, what]) => (
         { label: label.replace(/^Follow /, ""), run: () => followStream(what) })) },
-      !!moment && { label: "Surrounding events", items: SPANS.map(([label, seconds]) => ({ label, run: () => around(moment, seconds) })) },
+      !!moment && { label: "Surrounding events", items: SPANS.map(([label, seconds]) => (
+        // Over all computers the moment is shown in the same list, not in the open computer's.
+        { label, run: () => (combined ? change(rangeAround(moment, seconds)) : around(moment, seconds)) })) },
       "-",
       { label: "Hide as known-good", items: (judged ? knownRules(column, value) : []).map(([label, rule]) => (
         { label: label.replace(/^Hide (.*) as known-good$/, "$1").replace(/^(this|its) /, (word) => word[0].toUpperCase() + word.slice(1)), run: () => addKnown(rule) })) },
@@ -382,11 +423,15 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
     ];
   };
 
-  const all = (data?.columns ?? []).map((c, i) => [c, i] as const).filter(([c]) => !hide.includes(c));
+  // "Score" only orders these tables; it says nothing to read.
+  const unseen = /^(mem_links|mem_remote|pcap_remote|pcap_talkers)$/.test(source) ? [...hide, "Score"] : hide;
+  const all = (data?.columns ?? []).map((c, i) => [c, i] as const).filter(([c]) => !unseen.includes(c));
   // The timeline keeps its few columns, so user and tag never come and go.
-  const empty = hideEmpty && source !== "events" && data && data.rows.length > 0 ? all.filter(([, i]) => data.rows.every((r) => !r[i])) : [];
+  const empty = hideEmpty && source !== "events" && !combined && data && data.rows.length > 0 ? all.filter(([, i]) => data.rows.every((r) => !r[i])) : [];
   const columns: Column<(string | null)[]>[] = all.filter(([, i]) => !empty.some(([, at]) => at === i)).map(([c, i]) => ({
     id: c,
+    // A column of times is shown whole: half a time misleads.
+    className: data && data.rows.some((r) => r[i]) && data.rows.every((r) => !r[i] || isTime(r[i]!)) ? "when" : undefined,
     head: (
       <>
         <button className="head" onClick={() => sort(c)} title="Sort">
@@ -430,7 +475,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
   };
   const viewMenu: MenuEntry[] = [
     { label: "Columns…", checked: choosing, run: () => { closePanels(); setChoosing(!choosing); } },
-    source !== "events" && { label: "Hide empty columns", checked: hideEmpty, keepOpen: true, run: () => keepEmpty(!hideEmpty) },
+    source !== "events" && !combined && { label: "Hide empty columns", checked: hideEmpty, keepOpen: true, run: () => keepEmpty(!hideEmpty) },
     ...viewItems,
     judged && {
       label: source.startsWith("pcap_") ? "Hide noise" : "Hide known-good",
@@ -446,11 +491,6 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
       checked: listed !== undefined,
       run: () => { closePanels(); setListed(listed === undefined ? known.rules.join("\n") : undefined); },
     },
-    /^(files|file_hashes|online_hashes|virustotal|mhr_hashes|bazaar_hashes)$/.test(source) && {
-      label: "Online checks…",
-      checked: !!online,
-      run: () => { closePanels(); setOnline(online ? undefined : {}); },
-    },
   ];
 
   return (
@@ -464,9 +504,17 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
             { label: "Export CSV", title: "Every row that matches the filter", disabled: !total || exporting, run: exportAll },
             ...exportItems,
           ]} />
+          {/^(files|file_hashes|online_hashes|virustotal|mhr_hashes|bazaar_hashes)$/.test(source) && (
+            <button aria-expanded={!!online} title="VirusTotal, MalwareBazaar and Team Cymru; only file hashes are sent"
+              onClick={() => { closePanels(); setOnline(online ? undefined : {}); }}>Online checks</button>
+          )}
           {toolbar}
         </FilterBar>
         {notice}
+        {!!data?.left_out.length && (
+          <p className="error full" role="alert">Rows are missing. Not read: {data.left_out.join("; ")}</p>
+        )}
+        {hashes && <PasswordCheck />}
         {(filter.from || filter.to) && data && (
           <p className="note full">
             {data.time_columns.length ? `Time range checks: ${data.time_columns.join(", ")} (UTC unless a column says local)` : "This table has no time column."}
@@ -528,7 +576,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           {data && total === 0 && !busy && <p className="note">No rows match.</p>}
         </div>
         {minimap && rowClass && data && (
-          <Minimap asked={JSON.stringify([full(filter), version])} load={() => api.timelineOverview(full(filter), SLICES)}
+          <Minimap asked={JSON.stringify([source, full(filter), version])} load={() => api.timelineOverview(full(filter), SLICES, combined)}
             colour={rowClass} grid={grid} offset={offset} total={total} title={minimap} onJump={jump} />
         )}
         {choosing && (
@@ -547,6 +595,7 @@ export function DataView({ source, initial, hide = [], extra, onError, onSelect,
           </div>
         )}
         {online && <Online key={online.file ?? ""} file={online.file} onClose={() => setOnline(undefined)} />}
+        {look !== undefined && <ReputationPanel key={look} id={look} onClose={() => setLook(undefined)} />}
         {listed !== undefined && (
           <div className="facets">
             <div className="row">

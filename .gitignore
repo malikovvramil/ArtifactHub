@@ -5,6 +5,8 @@ tools/
 hashsets/
 vt.key
 mb.key
+abuseipdb.key
+settings.json
 vt_cache.json
 cases/
 __pycache__/

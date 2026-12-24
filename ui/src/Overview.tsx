@@ -7,6 +7,7 @@ import { label } from "./labels";
 import { useTime } from "./time";
 import { setKnown, useKnown, type Known } from "./known";
 import { SideList } from "./SideList";
+import { HASH_TABLES, PasswordCheck, useChecked } from "./Passwords";
 import "./overview.css";
 
 /** One ready-made answer: a table, the columns that matter and an optional filter. */
@@ -18,6 +19,8 @@ type Card = {
   sort?: string;
   /** Event logs name the user in different fields, so look everywhere. */
   userAnywhere?: boolean;
+  /** Rows shown, when more than the usual dozen are needed. */
+  limit?: number;
   /** The card links to the Execution view. */
   execution?: boolean;
 };
@@ -45,28 +48,44 @@ const QUESTIONS: Question[] = [
       where: [
         is("Category", "is", "System Info"),
         is("ValueName", "is one of",
-          "ComputerName|ProductName|EditionID|CurrentVersion|CSDVersion|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|IPAddress|DhcpServer|LeaseObtainedTime|LeaseTerminatesTime|LastLoggedOnUser|LastUsedUsername"),
+          "ComputerName|ProductName|EditionID|CurrentVersion|CSDVersion|CurrentBuildNumber|RegisteredOwner|InstallDate|TimeZoneKeyName|ShutdownTime|DhcpIPAddress|IPAddress|DhcpServer|LeaseObtainedTime|LeaseTerminatesTime|LastLoggedOnUser|LastLoggedOnDisplayName|LastUsedUsername"),
       ],
+      limit: 20,
     }],
   },
   {
     title: "Users and logons",
-    note: "Accounts come from SAM, logons from the Security log, which only keeps recent events.",
+    note: "Local accounts come from SAM, domain accounts from a domain controller's NTDS.dit, logons from the Security log, which only keeps recent events.",
     cards: [
+      { title: "Domain accounts and password hashes", source: "ntds_accounts",
+        columns: ["User", "Type", "Enabled", "Groups", "NTHash", "PasswordSet", "LastLogon", "RID"] },
+      { title: "Domain groups and members", source: "ntds_groups",
+        columns: ["Group", "Member", "MemberType", "How"] },
+      { title: "Local accounts and password hashes", source: "sam_accounts",
+        columns: ["User", "Enabled", "NTHash", "PasswordSet", "LastLogon", "RID"] },
+      { title: "Cached domain logons", source: "cached_logons", columns: ["User", "Domain", "DCC2", "Iterations"] },
+      { title: "LSA secrets", source: "lsa_secrets", columns: ["Name", "Value", "Updated"] },
       { title: "Accounts", source: "recmd_registry_useraccounts", sort: "LastLoginTime",
         columns: ["UserName", "UserId", "TotalLoginCount", "LastLoginTime", "CreatedOn", "PasswordHint", "Groups"] },
       events("Sign-ins at the computer or by Remote Desktop", "4624", "Security",
-        [is("PayloadData2", "is one of", "LogonType 2|LogonType 7|LogonType 10|LogonType 11")]),
+        [is("PayloadData2", "is one of", "LogonType 2|LogonType 7|LogonType 10|LogonType 11"),
+          is("PayloadData1", "does not contain", "Window Manager\\"), is("PayloadData1", "does not contain", "Font Driver Host\\")]),
       events("Sign-ins over the network", "4624", "Security", [is("PayloadData2", "is", "LogonType 3")]),
       events("Failed sign-ins", "4625", "Security"),
       events("Accounts created, changed or deleted", "4720|4722|4724|4725|4726|4732|4733", "Security"),
       events("Sessions (local and Remote Desktop)", "21|23|24|25", "TerminalServices-LocalSessionManager"),
+      { ...events("Remote Desktop connections made from this computer", "1024|1102", "TerminalServices-RDPClient"),
+        columns: ["TimeCreated", "EventId", "MapDescription", "PayloadData1", "UserId"] },
+      { title: "Computers typed into Remote Desktop", source: "recmd_registry_terminalserverclient", sort: "LastModified",
+        columns: ["HostName", "Username", "LastModified"] },
     ],
   },
   {
     title: "Programs run",
     note: "These sources prove different things. UserAssist and BAM name the user. Prefetch proves a run. Shimcache and Amcache mostly prove the file was there.",
     cards: [
+      { title: "Programs antivirus engines know (hash checks)", source: "mhr_hashes",
+        where: [is("result", "is", "detected")], columns: ["path", "detection_percent", "last_seen", "sha1"] },
       { title: "Typed in the Run box", source: "recmd_registry_runmru", sort: "OpenedOn", execution: true,
         columns: ["Executable", "OpenedOn", "MruPosition"] },
       { title: "UserAssist", source: "recmd_registry_userassist", sort: "LastExecuted",
@@ -83,12 +102,16 @@ const QUESTIONS: Question[] = [
   },
   {
     title: "Files opened and deleted",
-    note: "An entry proves a name was recorded, not what the file contained.",
+    note: "Unless its text is shown, an entry proves a name was recorded, not what the file contained.",
     cards: [
+      { title: "Renamed or moved files (USN journal)", source: "mftecmd_usn", sort: "UpdateTimestamp",
+        columns: ["UpdateTimestamp", "Name", "ParentPath", "UpdateReasons"],
+        where: [is("UpdateReasons", "contains", "Rename"), is("Extension", "is one of", ".exe|.txt|.ps1|.bat|.zip|.7z"),
+          is("ParentPath", "does not contain", "WinSxS")], limit: 20 },
       { title: "Recent documents", source: "recmd_registry_recentdocs", sort: "OpenedOn", columns: ["TargetName", "OpenedOn", "Extension"] },
       { title: "Open and Save windows", source: "recmd_registry_opensavepidlmru", sort: "OpenedOn", columns: ["AbsolutePath", "OpenedOn"] },
       { title: "Shortcut files", source: "lecmd_lnk", sort: "SourceModified", columns: ["LocalPath", "NetworkPath", "SourceModified", "SourceFile"] },
-      { title: "Jump lists", source: "jlecmd_automatic", sort: "LastModified", columns: ["Path", "LastModified", "AppIdDescription"] },
+      { title: "Jump lists", source: "jlecmd_automatic", sort: "LastModified", columns: ["Path", "Arguments", "LastModified", "AppIdDescription"] },
       { title: "Folders opened", source: "sbecmd_shellbags", sort: "LastInteracted", columns: ["AbsolutePath", "LastInteracted", "LastWriteTime"] },
       { title: "Deleted to Recycle Bin", source: "rbcmd_recyclebin", sort: "DeletedOn", columns: ["FileName", "FileSize", "DeletedOn"] },
       // Present even when the record of the original name is not.
@@ -97,6 +120,9 @@ const QUESTIONS: Question[] = [
       { title: "Deleted files still listed in the MFT", source: "mftecmd_mft", sort: "LastModified0x10",
         columns: ["FileName", "ParentPath", "FileSize", "Created0x10", "LastModified0x10"],
         where: [is("InUse", "is", "False"), is("IsDirectory", "is", "False")] },
+      { title: "Text of deleted and recycled files, kept in the MFT", source: "resident_files", sort: "Modified",
+        columns: ["Path", "OriginalPath", "Deleted", "Size", "Modified", "Text"],
+        where: [any(is("Deleted", "is", "True"), is("OriginalPath", "is not empty"))] },
     ],
   },
   {
@@ -131,11 +157,13 @@ const QUESTIONS: Question[] = [
     title: "Starts automatically",
     note: "Places that run without the user. Being listed here is normal for most software.",
     cards: [
-      { title: "Run keys and other autoruns", source: "recmd_registry", columns: ["Description", "ValueName", "ValueData"],
+      { title: "Run keys and other autoruns (Run keys: ATT&CK T1547.001)", source: "recmd_registry", sort: "LastWriteTimestamp",
+        columns: ["Description", "ValueName", "ValueData"],
         where: [is("Category", "is", "Autoruns"), is("Description", "does not contain", "TaskCache")] },
-      { title: "Scheduled tasks with a command", source: "recmd_registry_taskcache", sort: "LastStart", columns: ["Path", "Command", "Arguments", "LastStart"], where: [is("Command", "is not empty")] },
+      { title: "Scheduled tasks with a command (ATT&CK T1053.005)", source: "recmd_registry_taskcache", sort: "LastStart", columns: ["Path", "Command", "Arguments", "LastStart"], where: [is("Command", "is not empty")] },
       { title: "Services outside System32", source: "recmd_registry_services", columns: ["Name", "ImagePath", "StartMode"], where: [is("ImagePath", "is not empty"), is("ImagePath", "does not contain", "system32")] },
-      events("Services installed", "7045", "System"),
+      { ...events("Services installed (ATT&CK T1543.003)", "7045", "System"),
+        columns: ["TimeCreated", "EventId", "PayloadData1", "PayloadData2", "ExecutableInfo", "UserName"] },
     ],
   },
   {
@@ -163,6 +191,12 @@ const QUESTIONS: Question[] = [
     title: "Hidden and changed",
     note: "Files that hide or disguise something (open one to take the hidden part out), and registry values where the hive file and its transaction logs disagree.",
     cards: [
+      // Created and changed to the whole second and before NTFS noted the file: set, not happened.
+      { title: "Files with times set by hand", source: "mftecmd_mft", sort: "LastRecordChange0x10",
+        columns: ["FileName", "ParentPath", "Created0x10", "Created0x30", "LastModified0x10"],
+        where: [is("SI<FN", "is", "True"), is("uSecZeros", "is", "True"), is("Copied", "is", "False"), is("IsDirectory", "is", "False"),
+          is("ParentPath", "does not contain", "\\Windows"), is("ParentPath", "does not contain", "\\Program"),
+          is("ParentPath", "does not contain", "\\ProgramData")] },
       { title: "Hidden or disguised files", source: "hidden_content", columns: ["severity", "path", "finding", "content", "preview"],
         where: [is("severity", "is not", "low")] },
       { title: "Registry values the transaction logs changed", source: "registry_log_changes",
@@ -191,10 +225,12 @@ const QUESTIONS: Question[] = [
         columns: ["Owner", "PID", "Proto", "LocalAddr", "LocalPort", "ForeignAddr", "ForeignPort", "State", "Created"],
         where: [is("State", "is not empty"), is("State", "is not", "LISTENING")] },
       { title: "Suspicious memory regions", source: "mem_malfind", columns: ["Process", "PID", "Start VPN", "Protection", "Notes", "Hexdump"] },
+      { title: "YARA rules on injected code", source: "mem_yara", columns: ["ImageFileName", "PID", "Rule", "Value"] },
       { title: "Services outside System32", source: "mem_svcscan", columns: ["Name", "State", "Start", "Binary", "Binary (Registry)", "Dll"],
         where: [is("Binary (Registry)", "is not empty"), is("Binary (Registry)", "does not contain", "system32")] },
       { title: "Run keys", source: "mem_run_keys" },
       { title: "Console screen contents", source: "mem_consoles" },
+      { title: "Text of small files", source: "mem_resident_files", columns: ["FileName", "OriginalPath", "Size", "Text"] },
     ],
   },
   {
@@ -206,9 +242,14 @@ const QUESTIONS: Question[] = [
         columns: ["Time", "Notice", "Source", "Destination", "Port", "Detail"] },
       { title: "Processes on the captured computer", source: "pcap_processes", sort: "Started",
         columns: ["Started", "PID", "Name", "CommandLine", "DecodedCommand", "ParentPID", "ParentName", "UserName", "Connections"] },
+      { title: "Who connects most", source: "pcap_talkers",
+        columns: ["Connections", "Source", "Destination", "DestinationPort", "Protocol", "Bytes sent", "Bytes received", "First", "Last"] },
       { title: "Hosts", source: "pcap_hosts", columns: ["Address", "MAC", "Names", "UserNames", "SeenIn"] },
       { title: "Addresses, beside memory and the logs", source: "pcap_remote",
         columns: ["Address", "Kind", "Names", "Ports", "Bytes to it", "Bytes from it", "Regularity", "In memory", "In event logs"] },
+      { title: "Programs received over the network", source: "pcap_files", sort: "Time",
+        where: [is("Type", "contains", "Windows program")],
+        columns: ["Time", "Source", "Destination", "Name", "Size", "SHA256"] },
       { title: "Files in the traffic", source: "pcap_files", sort: "Time",
         columns: ["Time", "Source", "Destination", "DestinationPort", "Via", "Name", "Type", "Size", "SHA256"] },
       { title: "Passwords sent unencrypted", source: "pcap_credentials", sort: "Time",
@@ -265,6 +306,8 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
   const known = useKnown();
   const layout = useLayout(`overview:${card.title}:${card.source}`);
   const traffic = isTraffic(card);
+  const hashes = HASH_TABLES.includes(card.source);
+  const checked = useChecked();
 
   useEffect(() => {
     let current = true;
@@ -279,7 +322,7 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
       setData(page);
     })().catch((e) => current && setError(String(e)));
     return () => void (current = false);
-  }, [user, traffic && known]);
+  }, [user, traffic && known, hashes && checked]);
 
   if (error) return <p className="error">{card.title}: {error}</p>;
   if (data === undefined) return <p role="status">{card.title}: loading…</p>;
@@ -287,6 +330,8 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
 
   const named = (card.columns ?? []).filter((c) => data.columns.includes(c));
   const chosen = named.length ? named : data.columns.slice(0, 6);
+  // What a password check found stands beside the account.
+  if (hashes && data.columns.includes("Password") && !chosen.includes("Password")) chosen.splice(1, 0, "Password");
   const listed = [...new Set([...(data.columns.includes("User") ? ["User"] : []), ...chosen])].map((c) => [c, data.columns.indexOf(c)] as const);
   const at = data.rows.length ? listed.filter(([, i]) => data.rows.some((r) => r[i])) : listed;
   // The registry often records the same value in several keys.
@@ -314,7 +359,7 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
       </div>
       {unique.length === 0 ? <p className="note">{data.hidden > 0 ? "Only everyday traffic here." : "Nothing found."}</p> : (
         <div className="wide">
-          <DataTable layout={layout} columns={columns} rows={unique.slice(0, ROWS)}
+          <DataTable layout={layout} columns={columns} rows={unique.slice(0, card.limit ?? ROWS)}
             row={(row) => ({ tabIndex: 0, onClick: () => pick(row), onKeyDown: (e) => e.key === "Enter" && pick(row) })} />
         </div>
       )}
@@ -323,13 +368,13 @@ function CardView({ card, user, onOpen, onSelect, onExecution }: Props) {
 }
 
 /** Minutes ahead of UTC as "UTC−7" or "UTC+5:30". */
-const utc = (minutes: number) => {
+export const utc = (minutes: number) => {
   const all = Math.abs(minutes);
   const rest = all % 60;
   return `UTC${minutes < 0 ? "−" : "+"}${Math.floor(all / 60)}${rest ? `:${String(rest).padStart(2, "0")}` : ""}`;
 };
 /** A length of time such as "1 h" or "1 h 5 min". */
-const span = (minutes: number) => {
+export const span = (minutes: number) => {
   const all = Math.abs(minutes);
   return [all >= 60 && `${Math.floor(all / 60)} h`, all % 60 && `${all % 60} min`].filter(Boolean).join(" ");
 };
@@ -470,6 +515,7 @@ export function Overview({ onOpen, onExecution, onError }: OverviewProps) {
             <div key={question.title} className={i === chosen ? "pane answers page" : "pane answers page off"}>
               <p className="note">{question.note}</p>
               {question.title === "System" && <TimeZoneNote />}
+              {cards.some((c) => HASH_TABLES.includes(c.source)) && <PasswordCheck />}
               {cards.some((c) => c.source.startsWith("pcap_")) && (
                 <label className="check" title="Leaves out device discovery, vendors' update and certificate traffic, and the domains and addresses you listed. Rows that memory, the logs, a file or a password point to stay. Nothing is deleted.">
                   <input type="checkbox" checked={known.on} onChange={(e) => setKnown({ ...known, on: e.target.checked })} />

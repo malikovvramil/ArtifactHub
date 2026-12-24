@@ -175,7 +175,7 @@ pub fn keep(case: &Case, table: &str, columns: &[String], rules: &[String], valu
         return Ok(noise(case, table, rules, values)?.map(|n| format!("NOT coalesce({n}, false)")));
     }
     // A shortcut to a system program says what the user did, and its arguments can say more.
-    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table == "mhr_hashes" || table == "bazaar_hashes" || table.starts_with("pcap_") || table.starts_with("lecmd") || table.starts_with("jlecmd") {
+    if table == "hidden_content" || table == "file_hashes" || table == "online_hashes" || table == "virustotal" || table == "mhr_hashes" || table == "bazaar_hashes" || table == crate::ti::TABLE || table == crate::yara::TABLE || table.starts_with("pcap_") || table.starts_with("lecmd") || table.starts_with("jlecmd") {
         return Ok(None);
     }
     let Some(subject) = subject(columns) else { return Ok(None) };

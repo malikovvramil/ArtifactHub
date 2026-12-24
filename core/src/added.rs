@@ -59,6 +59,7 @@ impl Adding {
 /// Take files and folders into the case. Either all that could be read is recorded, or, when
 /// cancelled, nothing.
 pub fn add(case: &Case, sources: &[PathBuf], progress: Progress) -> Result<Added> {
+    let _loading = crate::gate::load(&case.folder, progress)?;
     case.db.execute_batch("BEGIN")?;
     let mut adding = Adding::default();
     let done = take_all(case, sources, progress, &mut adding);
@@ -144,7 +145,8 @@ fn take_all(case: &Case, sources: &[PathBuf], progress: Progress, adding: &mut A
             adding.roots.pop();
             adding.problem(format!("{shown}: nothing was added from it"));
         } else {
-            progress(&format!("{shown}: added {} files", adding.added.files - before));
+            let count = adding.added.files - before;
+            progress(&format!("{shown}: added {count} {}", if count == 1 { "file" } else { "files" }));
         }
     }
     Ok(())
@@ -265,6 +267,17 @@ fn take(case: &Case, from: &Path, origin: &Path, name: &str, adding: &mut Adding
 fn recorded(case: &Case, path: &str) -> Option<String> {
     let sql = format!("SELECT sha256 FROM {TABLE} WHERE path = ?");
     case.db.query_row(&sql, params![path], |r| r.get(0)).ok()
+}
+
+/// Where an added file is stored. Only for reading it through: see `open`.
+pub(crate) fn stored(case: &Case, path: &str) -> Result<PathBuf> {
+    recorded(case, path).ok_or_else(|| anyhow!("this file was not added to the case"))?;
+    let stored = case.folder.join(safe_relpath(path.strip_prefix("case:").unwrap_or(path)));
+    let real = stored.canonicalize().context("the file is not there (removed by antivirus?)")?;
+    if !real.starts_with(case.folder.canonicalize()?.join("added")) || !real.is_file() {
+        bail!("not a file of this case");
+    }
+    Ok(real)
 }
 
 /// A working copy of an added file for the viewer, checked against the recorded SHA-256. The

@@ -21,6 +21,8 @@
     - {time: ConnectionTime, type: "TCP connection or port (memory)", path: Owner, description: "{Proto} {LocalAddr}:{LocalPort} -> {ForeignAddr}:{ForeignPort} {State} {Owner} PID {PID}"}
 - {id: svcscan, plugin: windows.svcscan, group: Persistence, name: "Services", quick: true}
 - {id: malfind, plugin: windows.malware.malfind, group: "Injected and hidden", name: "Suspicious memory regions (malfind)", quick: true}
+# Runs after malfind, over the processes where it found a program nothing loaded.
+- {id: yara, plugin: windows.vadyarascan, group: "Injected and hidden", name: "YARA rules on injected code", quick: true}
 
 - {id: dlllist, plugin: windows.dlllist, group: Processes, name: "Loaded DLLs"}
 - {id: handles, plugin: windows.handles, group: Processes, name: "Open handles (slow)"}
@@ -46,6 +48,7 @@
 - {id: consoles, plugin: windows.consoles, group: "User activity", name: "Console screen contents"}
 - {id: filescan, plugin: windows.filescan, group: Files, name: "Files in memory"}
 - {id: mftscan, plugin: windows.mftscan.MFTScan, group: Files, name: "MFT records in memory"}
+- {id: resident_files, plugin: windows.mftscan.ResidentData, group: Files, name: "Text of small files kept in MFT records"}
 - {id: hivelist, plugin: windows.registry.hivelist, group: Files, name: "Registry hives in memory"}
 - {id: hashdump, plugin: windows.registry.hashdump, group: Passwords, name: "Local password hashes"}
 - {id: lsadump, plugin: windows.registry.lsadump, group: Passwords, name: "LSA secrets"}

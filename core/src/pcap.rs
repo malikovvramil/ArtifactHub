@@ -27,6 +27,44 @@ const LONGEST: usize = 4000;
 /// This many ports of one address, or addresses at one port, tried in vain is a scan.
 const MANY_TRIED: usize = 15;
 
+/// This many connections to one login service within this time is more than a person makes.
+const GUESSING_TRIES: usize = 100;
+const GUESSING_SECONDS: f64 = 600.0;
+
+/// The services that ask for a password at the start of a connection. Web ports are left out:
+/// a browser opens hundreds of those.
+fn login_service(port: u16) -> Option<&'static str> {
+    Some(match port {
+        21 => "FTP",
+        22 => "SSH",
+        23 => "Telnet",
+        110 => "POP3",
+        143 => "IMAP",
+        445 => "SMB",
+        993 => "IMAPS",
+        995 => "POP3S",
+        1433 => "SQL Server",
+        3306 => "MySQL",
+        3389 => "RDP",
+        5432 => "PostgreSQL",
+        5900 => "VNC",
+        5985 | 5986 => "WinRM",
+        _ => return None,
+    })
+}
+
+/// The most of these, sorted by time, that fall within any `seconds`.
+fn busiest(sorted: &[(f64, &str)], seconds: f64) -> usize {
+    let (mut start, mut most) = (0, 0);
+    for (end, (at, _)) in sorted.iter().enumerate() {
+        while at - sorted[start].0 > seconds {
+            start += 1;
+        }
+        most = most.max(end - start + 1);
+    }
+    most
+}
+
 /// The fields asked of tshark. Nothing here carries the bytes of what was transferred; a
 /// certificate is part of how a connection is set up.
 const FIELDS: [&str; 70] = [
@@ -610,6 +648,33 @@ impl Capture {
                 let detail = format!("{} addresses tried with no answer or refused: {}", targets.len(), some(targets));
                 found.push(row(first, "Address sweep", source, "", port, detail, ""));
             }
+        }
+
+        // Very many connections from one address to one place where a password is asked for.
+        let mut logins: BTreeMap<(&str, &str, u16), Vec<(f64, &str)>> = BTreeMap::new();
+        for c in self.conversations.iter().filter(|c| c.protocol == "TCP" && c.opened_by.is_some()) {
+            let (from, to) = (&c.sides[c.opener()], &c.sides[1 - c.opener()]);
+            let Ok(port) = to.port.parse::<u16>() else { continue };
+            if login_service(port).is_some() {
+                logins.entry((from.address.as_str(), to.address.as_str(), port)).or_default().push((c.first.0, c.first.1.as_str()));
+            }
+        }
+        for ((source, target, port), mut tried) in logins {
+            tried.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let at_once = busiest(&tried, GUESSING_SECONDS);
+            if at_once < GUESSING_TRIES {
+                continue;
+            }
+            let (first, last) = (tried[0].1, tried[tried.len() - 1].1);
+            let detail = format!(
+                "{} connections to {} (port {port}), {at_once} of them within {} minutes; from {first} to {last}",
+                tried.len(),
+                login_service(port).unwrap_or_default(),
+                GUESSING_SECONDS as u64 / 60
+            );
+            let ip = if source.contains(':') { "ipv6" } else { "ip" };
+            let filter = format!("{ip}.src == {source} && {ip}.dst == {target} && tcp.dstport == {port}");
+            found.push(row(first, "Possible password guessing", source, target, &port.to_string(), detail, &filter));
         }
 
         // Data carried out as names: very many, or very long, names under one domain.
@@ -1386,6 +1451,7 @@ pub(crate) struct Source {
 /// Write the tables into the folder `prepare` made and put them in the case in place of earlier
 /// network tables, with their events in the timeline. A failure leaves the earlier ones.
 pub(crate) fn publish(case: &Case, tables: Vec<Table>, source: Source, progress: Progress) -> Result<()> {
+    let _loading = crate::gate::load(&case.folder, progress)?;
     let out = case.folder.join("output").join("pcap");
     let (fresh, earlier) = (out.with_extension("new"), out.with_extension("old"));
     let mut written = Vec::new();
@@ -1609,6 +1675,14 @@ mod tests {
         record.extend((handshake.len() as u16).to_be_bytes());
         record.extend(handshake);
         record
+    }
+
+    #[test]
+    fn many_logins_in_a_short_time_are_counted() {
+        let times: Vec<(f64, &str)> = [0.0, 1.0, 2.0, 700.0, 701.0].iter().map(|t| (*t, "")).collect();
+        assert_eq!(busiest(&times, 600.0), 3);
+        assert_eq!(busiest(&[], 600.0), 0);
+        assert_eq!((login_service(3389), login_service(443)), (Some("RDP"), None));
     }
 
     #[test]

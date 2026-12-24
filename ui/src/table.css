@@ -2,6 +2,7 @@
 th[data-col] { user-select: none; padding-right: 12px; }
 th .resizer { position: absolute; top: 0; bottom: 0; right: 0; width: 7px; cursor: col-resize; touch-action: none; border-right: 1px solid var(--line); }
 th .resizer:hover, th .resizer:active { border-right: 3px solid var(--accent); }
+th.when, td.when { max-width: none; }
 th.drop-before { box-shadow: inset 3px 0 var(--accent); }
 th.drop-after { box-shadow: inset -3px 0 var(--accent); }
 th.fill, td.fill { padding-inline: 0; max-width: none; }

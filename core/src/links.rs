@@ -301,6 +301,10 @@ fn process_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
         entry.0 += 1;
         entry.1 |= r[1].contains("MZ") || r[2].trim_start().starts_with("4d 5a");
     }
+    let mut matched: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for r in read(case, "mem_yara", &["PID", "Rule"], "", &[])? {
+        matched.entry(r[0].clone()).or_default().insert(r[1].clone());
+    }
     let mut remote: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut outside: HashSet<String> = HashSet::new();
     for r in read(case, "mem_netscan", &["PID", "ForeignAddr", "ForeignPort"], "", &[])? {
@@ -329,6 +333,9 @@ fn process_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
             Some((count, true)) => flags.push((50, format!("a program image in memory it did not load ({count} regions, MZ header)"))),
             Some((count, false)) => flags.push((10, format!("writable and executable memory ({count} regions)"))),
             None => {}
+        }
+        if let Some(rules) = matched.get(&p.pid).filter(|_| running) {
+            flags.push((70, format!("its memory matches the rule {}", rules.iter().cloned().collect::<Vec<_>>().join(", "))));
         }
         if !p.listed && running && has(case, "mem_pslist", &["PID"])? {
             flags.push((30, "only found by scanning: hidden, or already gone".into()));
@@ -670,9 +677,51 @@ fn capture_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
     Ok(rows)
 }
 
+const TALKER_COLUMNS: [&str; 9] =
+    ["Connections", "Source", "Destination", "DestinationPort", "Protocol", "Bytes sent", "Bytes received", "First", "Last"];
+
+/// Who connects to what, the most connections first: one row for each source, destination and port.
+fn talker_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
+    let wanted = ["Source", "Destination", "DestinationPort", "Protocol", "BytesSent", "BytesReceived", "Start", "End"];
+    #[derive(Default)]
+    struct Talk {
+        connections: i64,
+        sent: i64,
+        received: i64,
+        first: String,
+        last: String,
+    }
+    let mut talks: BTreeMap<[String; 4], Talk> = BTreeMap::new();
+    for r in read(case, "pcap_conversations", &wanted, "", &[])? {
+        let number = |i: usize| r[i].parse::<i64>().unwrap_or(0);
+        let talk = talks.entry([r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone()]).or_default();
+        talk.connections += 1;
+        talk.sent += number(4);
+        talk.received += number(5);
+        if talk.first.is_empty() || r[6] < talk.first {
+            talk.first = r[6].clone();
+        }
+        if r[7] > talk.last {
+            talk.last = r[7].clone();
+        }
+    }
+    let mut rows: Vec<(i64, Row)> = talks
+        .into_iter()
+        .map(|([source, destination, port, protocol], t)| {
+            let row = vec![
+                t.connections.to_string(), source, destination, port, protocol,
+                t.sent.to_string(), t.received.to_string(), t.first, t.last,
+            ];
+            (t.connections, row)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(rows)
+}
+
 /// Make the tables again from what the case holds now.
 pub fn build(case: &Case) -> Result<()> {
-    case.db.execute_batch("DROP TABLE IF EXISTS mem_links; DROP TABLE IF EXISTS mem_remote; DROP TABLE IF EXISTS pcap_remote;")?;
+    case.db.execute_batch("DROP TABLE IF EXISTS mem_links; DROP TABLE IF EXISTS mem_remote; DROP TABLE IF EXISTS pcap_remote; DROP TABLE IF EXISTS pcap_talkers;")?;
     let processes = process_rows(case)?;
     if !processes.is_empty() {
         write(case, "mem_links", &LINK_COLUMNS, &processes)?;
@@ -684,6 +733,10 @@ pub fn build(case: &Case) -> Result<()> {
     let captured = capture_rows(case)?;
     if !captured.is_empty() {
         write(case, "pcap_remote", &CAPTURE_COLUMNS, &captured)?;
+    }
+    let talkers = talker_rows(case)?;
+    if !talkers.is_empty() {
+        write(case, "pcap_talkers", &TALKER_COLUMNS, &talkers)?;
     }
     Ok(())
 }

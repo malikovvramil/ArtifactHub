@@ -1,6 +1,7 @@
 //! Read queries for the UI and the report. Column names are checked against the
 //! table and every value is bound, so nothing typed by the user becomes SQL.
 use crate::case::Case;
+use crate::computers::ALL;
 use crate::ingest::{columns, quote, tool_tables};
 use anyhow::{bail, Result};
 use duckdb::{params, params_from_iter};
@@ -58,6 +59,8 @@ pub struct Page {
     pub time_columns: Vec<String>,
     /// Matching rows left out as known-good.
     pub hidden: i64,
+    /// Computers whose rows are missing from all computers' events, and why.
+    pub left_out: Vec<String>,
 }
 
 struct Source {
@@ -65,7 +68,16 @@ struct Source {
     columns: Vec<String>,
 }
 
-/// "events" (with tags), "files", "jobs" or a tool table.
+/// The tables to browse and search: what the tools made, and the reputation answers.
+fn listed(case: &Case) -> Result<Vec<String>> {
+    let mut list = tool_tables(case)?;
+    if !columns(case, crate::ti::TABLE)?.is_empty() {
+        list.push(crate::ti::TABLE.to_string());
+    }
+    Ok(list)
+}
+
+/// "events" (with tags), every computer's events, "files", "jobs" or a listed table.
 fn source(case: &Case, name: &str) -> Result<Source> {
     if name == "events" {
         return Ok(Source {
@@ -73,7 +85,12 @@ fn source(case: &Case, name: &str) -> Result<Source> {
             columns: EVENT_COLUMNS.map(String::from).to_vec(),
         });
     }
-    if name != "files" && name != "jobs" && !tool_tables(case)?.iter().any(|t| t == name) {
+    // The view `computers::combine` made on this connection.
+    if name == ALL {
+        let columns = std::iter::once("computer").chain(EVENT_COLUMNS).map(String::from).collect();
+        return Ok(Source { from: format!("temp.main.{ALL}"), columns });
+    }
+    if name != "files" && name != "jobs" && !listed(case)?.iter().any(|t| t == name) {
         bail!("unknown table");
     }
     let mut list = columns(case, name)?;
@@ -313,11 +330,12 @@ fn prepare(case: &Case, name: &str, filter: &Filter) -> Result<Query> {
     let source = source(case, name)?;
     let time_columns = match filter.ranged() {
         false => Vec::new(),
-        true if name == "events" => vec!["ts_utc".to_string()],
+        true if name == "events" || name == ALL => vec!["ts_utc".to_string()],
         true => time_columns(case, &source)?,
     };
     let (mut clause, mut values) = where_sql(&source, filter, &time_columns)?;
-    if filter.hide_known {
+    // What is known-good is judged with each computer's own tables, so not across computers.
+    if filter.hide_known && name != ALL {
         if let Some(keep) = crate::known::keep(case, name, &source.columns, &filter.known, &mut values)? {
             clause = if clause.is_empty() { format!("WHERE {keep}") } else { format!("{clause} AND {keep}") };
         }
@@ -353,9 +371,13 @@ fn order(query: &Query, name: &str, filter: &Filter) -> String {
         let c = quote(&filter.sort);
         let way = if filter.descending { "DESC" } else { "ASC" };
         // Numbers and times stored as text still sort by value.
-        format!("ORDER BY try_cast({} AS DOUBLE) {way} NULLS LAST, {c} {way} NULLS LAST", text_of(&filter.sort))
+        // Equal values of two computers keep one order, or pages could repeat a row.
+        let tie = if name == ALL { ", computer, id" } else { "" };
+        format!("ORDER BY try_cast({} AS DOUBLE) {way} NULLS LAST, {c} {way} NULLS LAST{tie}", text_of(&filter.sort))
     } else if name == "events" {
         "ORDER BY ts_utc DESC, id DESC".into()
+    } else if name == ALL {
+        "ORDER BY ts_utc DESC, computer, id DESC".into()
     } else {
         String::new()
     }
@@ -364,12 +386,17 @@ fn order(query: &Query, name: &str, filter: &Filter) -> String {
 /// The whole filtered timeline in screen order, cut into `slices` equal parts: the number of rows,
 /// and for each part what kinds of event it holds (slice, artifact, event type, log channel).
 pub fn overview(case: &Case, filter: &Filter, slices: i64) -> Result<(i64, Vec<(i64, String, String, String)>)> {
-    let query = prepare(case, "events", filter)?;
+    overview_of(case, "events", filter, slices)
+}
+
+/// The same for "events" or for every computer's events.
+pub fn overview_of(case: &Case, name: &str, filter: &Filter, slices: i64) -> Result<(i64, Vec<(i64, String, String, String)>)> {
+    let query = prepare(case, name, filter)?;
     let total = count(case, &query)?;
     if total == 0 {
         return Ok((0, Vec::new()));
     }
-    let order = order(&query, "events", filter);
+    let order = order(&query, name, filter);
     // Only a numbered event needs its channel, which is its path, to be told apart.
     let sql = format!(
         "SELECT DISTINCT (n * {slices}) // {total} AS slice, artifact, event_type, channel FROM (\
@@ -417,7 +444,7 @@ pub fn page(case: &Case, name: &str, filter: &Filter, offset: i64, limit: i64) -
     let width = query.source.columns.len();
     let rows = stmt.query_map(params_from_iter(&values), |r| (0..width).map(|i| r.get(i)).collect())?;
     let rows = rows.collect::<std::result::Result<_, _>>()?;
-    Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns, hidden })
+    Ok(Page { columns: query.source.columns, rows, total, time_columns: query.time_columns, hidden, left_out: Vec::new() })
 }
 
 /// Write every row the filter matches to <case>/export; nothing is held in memory.
@@ -480,7 +507,7 @@ pub fn search(case: &Case, filter: &Filter) -> Result<Vec<(String, i64)>> {
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
-    for name in ["events".to_string(), "files".to_string()].into_iter().chain(tool_tables(case)?) {
+    for name in ["events".to_string(), "files".to_string()].into_iter().chain(listed(case)?) {
         let found = count(case, &prepare(case, &name, filter)?)?;
         if found > 0 {
             hits.push((name, found));
@@ -510,7 +537,7 @@ pub fn set_tag(case: &Case, event: i64, tag: &str, note: &str) -> Result<()> {
 }
 
 pub fn tables(case: &Case) -> Result<Vec<(String, i64)>> {
-    tool_tables(case)?
+    listed(case)?
         .into_iter()
         .map(|t| {
             let count = case.db.query_row(&format!("SELECT count(*) FROM {}", quote(&t)), [], |r| r.get(0))?;

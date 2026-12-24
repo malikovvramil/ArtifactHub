@@ -260,13 +260,15 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     // done first: those checks run once the rest can be looked at.
     let (late, mut launches): (Vec<_>, Vec<_>) = launches.into_iter().partition(|l| l.tool.mode.starts_with("hashes"));
     // The slow ones start first so they do not end up running alone at the end.
-    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "evtxecmd" | "srumecmd" | "recmd" | "recmd_unlogged"));
+    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "mftecmd_usn" | "evtxecmd" | "srumecmd" | "recmd" | "recmd_unlogged"));
     let step = Instant::now();
     let mut finished = launch_all(launches, &source, &items, progress)?;
     stop::check()?;
     progress(&format!("Tools ran in {:.1} s", step.elapsed().as_secs_f32()));
 
-    // Nothing in the case's database has changed so far. From here the new results replace the old.
+    // Nothing in the case's database has changed so far. From here the new results replace the old,
+    // with no other run of this case loading at the same time.
+    let loading = crate::gate::load(&case.folder, progress)?;
     let step = Instant::now();
     progress("Loading results");
     ingest::clear_events(case)?;
@@ -312,9 +314,13 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     }
     crate::chain::build(case)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
+    drop(loading);
     if !late.is_empty() {
         progress(READY);
-        for result in launch_all(late, &source, &items, progress)? {
+        let checked = launch_all(late, &source, &items, progress)?;
+        // Kept even after "Cancel", which the checks themselves answer to.
+        let _loading = crate::gate::wait(&case.folder);
+        for result in checked {
             store(case, result, progress, &mut failed)?;
         }
         // What runs and what was run are marked with what the checks said.
