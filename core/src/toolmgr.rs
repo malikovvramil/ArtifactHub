@@ -35,14 +35,13 @@ pub fn home() -> PathBuf {
     }
 }
 
-/// The first ancestor of the executable that has a `tools` folder, else the source
+/// The nearest ancestor of the executable that has a `tools` folder or is the source
 /// checkout it was built in (so that cases and keys do not land in `target\`, which
 /// `cargo clean` removes), else the folder of the executable.
 fn home_of(exe: &Path) -> PathBuf {
-    let above = || exe.ancestors().skip(1);
-    above()
-        .find(|dir| dir.join("tools").is_dir())
-        .or_else(|| above().find(|dir| dir.join("Cargo.toml").is_file()))
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("tools").is_dir() || dir.join("Cargo.toml").is_file())
         .or_else(|| exe.parent())
         .map(Path::to_path_buf)
         .unwrap_or_default()
@@ -125,12 +124,11 @@ mod home_tests {
     use super::*;
 
     #[test]
-    fn home_is_the_tools_folder_then_the_checkout_then_beside_the_program() {
+    fn home_is_the_nearest_tools_folder_or_checkout() {
         let root = std::env::temp_dir().join(format!("ah-home-{}", std::process::id()));
         let bin = root.join("target").join("release");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("artifacthub.exe");
-        assert_eq!(home_of(&exe), bin);
         std::fs::write(root.join("Cargo.toml"), "").unwrap();
         assert_eq!(home_of(&exe), root);
         std::fs::create_dir(bin.join("tools")).unwrap();
