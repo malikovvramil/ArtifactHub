@@ -1,0 +1,38 @@
+/* Views of the file viewer. Colours and base controls come from style.css. */
+.viewer-bar input.wide-input { flex: 0 1 360px; min-width: 180px; }
+.grid tbody tr.opens { cursor: pointer; }
+.grid td.entry-name { max-width: 640px; }
+.grid td.num { text-align: right; }
+
+.details td { vertical-align: top; user-select: text; }
+.details td.detail-name { color: var(--dim); }
+.details td.detail-value { width: 100%; max-width: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Fitting goes by the longest line, so nothing wraps while it is measured. */
+.details.measuring td.detail-value { white-space: pre; overflow-wrap: normal; }
+.details td button { padding: 0 8px; font-size: 12px; }
+
+.viewer-bar form.reg-path { flex: 1; min-width: 320px; }
+.reg-path input { flex: 1; min-width: 0; font-family: Consolas, monospace; }
+.reg-dirty { border-left: 3px solid light-dark(#b25e00, #f0a94a); }
+.reg-tree { width: 300px; flex-shrink: 0; overflow: auto; border-right: 1px solid var(--line); }
+/* The height must equal ROW in views/Registry.tsx. */
+.reg-node { height: 22px; line-height: 22px; white-space: nowrap; cursor: default; min-width: max-content; padding-right: 8px; }
+.reg-node:hover { background: var(--panel); }
+.reg-node.selected { background: var(--panel); color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+.reg-twist { display: inline-block; width: 16px; text-align: center; color: var(--dim); }
+.reg-values td.reg-name { max-width: 260px; }
+.reg-values td.reg-data { max-width: 460px; }
+.reg-values td.reg-name, .reg-values td.reg-data { white-space: pre; }
+.reg-value { max-height: 35%; overflow: auto; border-top: 1px solid var(--line); padding: 8px 12px; user-select: text; }
+.reg-value .row { flex-wrap: wrap; align-items: center; }
+.reg-value p { margin: 6px 0 0; font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+aside.reg-results { width: 320px; gap: 4px; }
+.reg-results .row { align-items: center; justify-content: space-between; }
+.reg-results .row strong { overflow-wrap: anywhere; }
+.reg-hit { display: flex; flex-direction: column; flex-shrink: 0; text-align: left; overflow-wrap: anywhere; font-size: 12px; }
+/* A followed stream: the client's words in one colour, the server's in the other. */
+.from-client { color: light-dark(#8f1d1d, #ff9d9d); background: light-dark(#fdeeee, #3a2020); }
+.from-server { color: light-dark(#163f8f, #9dc0ff); background: light-dark(#eef3fd, #1d2740); }
+.stream > div { margin-bottom: 4px; }
+.stream > div > div { white-space: pre-wrap; overflow-wrap: anywhere; content-visibility: auto; contain-intrinsic-size: auto 300px; }
+.stream .to-decoder { float: right; margin-left: 8px; padding: 0 8px; font-size: 12px; }

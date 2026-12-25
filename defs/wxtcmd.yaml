@@ -1,0 +1,15 @@
+id: wxtcmd
+name: WxTCmd
+exe: WxTCmd.exe
+wave: 3
+select: ['/ActivitiesCache\.db$']
+also: ['/ActivitiesCache\.db-(wal|shm)$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}"]
+outputs:
+  - match: 'ActivityOperations\.csv$'
+    table: wxtcmd_activityoperations
+  - match: 'PackageIDs?\.csv$'
+    table: wxtcmd_packageids
+  - match: 'Activity\.csv$'
+    table: wxtcmd_activity

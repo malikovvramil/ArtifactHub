@@ -1,0 +1,13 @@
+id: appcompatcacheparser
+name: AppCompatCacheParser
+exe: AppCompatCacheParser.exe
+wave: 2
+select: ['(^|/)Windows/System32/config/SYSTEM$']
+also: ['(^|/)Windows/System32/config/SYSTEM\.LOG\d$']
+mode: file
+args: ["-f", "{input}", "--csv", "{out}", "--csvf", "shimcache.csv"]
+outputs:
+  - match: 'shimcache\.csv$'
+    table: appcompatcacheparser_shimcache
+    events:
+      - {time: LastModifiedTimeUTC, type: "Shimcache entry (file modified)", path: Path, description: "{Path}"}

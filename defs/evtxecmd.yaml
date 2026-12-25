@@ -1,0 +1,10 @@
+id: evtxecmd
+name: EvtxECmd
+exe: EvtxECmd.exe
+select: ['\.evtx$']
+args: ["-d", "{input}", "--csv", "{out}", "--csvf", "evtx.csv"]
+outputs:
+  - match: '^evtx\.csv$'
+    table: evtxecmd_evtx
+    events:
+      - {time: TimeCreated, type: "Event {EventId}", path: Channel, user: UserName, description: "{MapDescription} {PayloadData1} {PayloadData2}"}

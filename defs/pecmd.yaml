@@ -1,0 +1,12 @@
+id: pecmd
+name: PECmd
+exe: PECmd.exe
+select: ['(^|/)Windows/Prefetch/[^/]+\.pf$']
+args: ["-d", "{input}", "--csv", "{out}", "--csvf", "prefetch.csv"]
+outputs:
+  - match: '_Timeline\.csv$'
+    table: pecmd_timeline
+    events:
+      - {time: RunTime, type: "Program executed", path: ExecutableName, description: "{ExecutableName}"}
+  - match: 'prefetch\.csv$'
+    table: pecmd_prefetch

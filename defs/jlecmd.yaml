@@ -1,0 +1,11 @@
+id: jlecmd
+name: JLECmd
+exe: JLECmd.exe
+wave: 2
+select: ['destinations-ms$']
+args: ["-d", "{input}", "--csv", "{out}", "--csvf", "jumplist.csv"]
+outputs:
+  - match: 'AutomaticDestinations\.csv$'
+    table: jlecmd_automatic
+    events:
+      - {time: LastModified, type: "Jump list access", path: Path, description: "{AppIdDescription}: {Path}"}

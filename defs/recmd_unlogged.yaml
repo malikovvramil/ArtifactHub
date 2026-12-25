@@ -1,0 +1,13 @@
+# The same registry read once more without the transaction logs, to show what the logs changed.
+id: recmd_unlogged
+name: RECmd (hive files without transaction logs)
+exe: RECmd.exe
+wave: 2
+select: ['(^|/)Windows/System32/config/(SYSTEM|SOFTWARE|SAM|SECURITY)$', '(^|/)Users/[^/]+/NTUSER\.DAT$', '/UsrClass\.dat$']
+mode: file
+args: ["-f", "{input}", "--nl", "--bn", "{tooldir}/BatchExamples/Kroll_Batch.reb", "--csv", "{out}", "--csvf", "registry.csv"]
+# Only the listed output is loaded; the per-plugin files would repeat the other run's tables.
+only_listed: true
+outputs:
+  - match: '^registry\.csv$'
+    table: registry_without_logs

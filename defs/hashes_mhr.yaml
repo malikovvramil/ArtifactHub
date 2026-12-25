@@ -1,0 +1,13 @@
+# Not a program, and off unless ticked: sends the SHA-1 of each program to hash.cymru.com, unencrypted.
+# Free for non-commercial use, https://www.team-cymru.com/mhr
+id: hashes_mhr
+name: "Malware Hash Registry (Team Cymru): sends hashes to hash.cymru.com, unencrypted"
+exe: ""
+wave: 3
+mode: hashes_mhr
+optional: true
+select: ['(?i)\.(exe|dll|sys|msi|ocx|cpl|scr|efi)$']
+args: []
+outputs:
+  - match: 'mhr\.csv$'
+    table: mhr_hashes

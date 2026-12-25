@@ -1,0 +1,16 @@
+id: outlook
+name: Outlook mail
+exe: ""
+wave: 3
+mode: native
+select: ['\.(pst|ost)$']
+args: []
+outputs:
+  - match: 'outlook_messages\.csv$'
+    table: outlook_messages
+    events:
+      - {time: Time, type: "E-mail", description: "{From} to {To}: {Subject}"}
+  - match: 'outlook_attachments\.csv$'
+    table: outlook_attachments
+    events:
+      - {time: Time, type: "E-mail attachment", path: FileName, description: "{FileName} in: {Subject}"}

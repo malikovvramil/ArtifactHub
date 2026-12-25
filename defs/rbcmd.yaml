@@ -1,0 +1,11 @@
+id: rbcmd
+name: RBCmd
+exe: RBCmd.exe
+wave: 2
+select: ['(^|/)\$Recycle\.Bin/.*/\$I[^/]+$']
+args: ["-d", "{input}", "--csv", "{out}", "--csvf", "recyclebin.csv"]
+outputs:
+  - match: 'recyclebin\.csv$'
+    table: rbcmd_recyclebin
+    events:
+      - {time: DeletedOn, type: "File deleted", path: FileName, description: "{FileName} ({SourceName})"}

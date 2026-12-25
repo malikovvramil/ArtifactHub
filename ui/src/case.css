@@ -1,0 +1,36 @@
+/* The Case screen: first a choice, then one thing on screen at a time, in a centred column. */
+.page.cs-page { align-items: center; gap: 16px; }
+.cs-page > *, .page.cs-page > label, .page.cs-page > .log { width: min(900px, 100%); }
+.page.cs-page > .log { align-self: center; }
+.cs-page h2 { margin: 0; font-size: 20px; }
+.cs-page h3 { margin: 4px 0 -4px; font-size: 14px; }
+.page.cs-page > .cs-start { width: min(640px, 100%); }
+.cs-start { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16vh; }
+.cs-choice { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 40px 20px; border-radius: 10px; background: var(--panel); }
+.cs-choice strong { font-size: 18px; }
+.cs-choice span { color: var(--dim); }
+.cs-choice:hover:enabled { border-color: var(--accent); }
+.cs-recent { grid-column: 1 / -1; text-align: center; }
+.cs-head { display: flex; align-items: center; gap: 12px; }
+.cs-spacer { flex: 1; }
+.cs-computers { flex-wrap: wrap; align-items: center; }
+.cs-card { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.cs-card > * { max-width: 100%; }
+.page .cs-card label:not(.check), .page .cs-card details, .cs-card .plan, .cs-card .cs-group { width: 100%; }
+.cs-card .note { padding: 0; margin: 0; }
+.cs-switch, .cs-tabs { display: flex; flex-wrap: wrap; }
+.cs-switch button { padding: 6px 18px; border-radius: 0; }
+.cs-switch button:first-child { border-radius: 6px 0 0 6px; }
+.cs-switch button:last-child { border-radius: 0 6px 6px 0; }
+.cs-tabs { width: 100%; gap: 4px; border-bottom: 1px solid var(--line); }
+.cs-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 12px; }
+.cs-tabs button.selected { border-bottom-color: var(--accent); color: var(--accent); }
+.cs-pick, .cs-run { flex-wrap: wrap; align-items: center; gap: 12px; }
+.cs-group { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.cs-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+.cs-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px 16px; width: 100%; }
+.page .cs-checks label.check { align-items: flex-start; gap: 6px; width: 100%; }
+.cs-checks span { display: flex; flex-direction: column; min-width: 0; }
+.cs-checks small { color: var(--dim); }
+.cs-group .checks { width: 100%; margin: 0; }
+.cs-link { border: 0; background: none; padding: 0; color: var(--accent); }

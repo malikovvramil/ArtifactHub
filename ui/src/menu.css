@@ -1,0 +1,8 @@
+.menu { z-index: 100; box-shadow: 0 4px 14px rgb(0 0 0 / 0.25); max-width: 340px; }
+.menu:focus { outline: none; }
+.menu button { display: flex; align-items: center; gap: 8px; white-space: nowrap; flex: none; }
+.menu button.open, .menu button:focus-visible { background: var(--panel); }
+.menu button .label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.menu button .dim, .menu button .arrow { color: var(--dim); font-size: 12px; }
+.menu button .mark { width: 12px; flex: none; }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 3px 4px; width: auto; align-self: stretch; }

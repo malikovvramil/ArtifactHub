@@ -1,0 +1,13 @@
+id: srumecmd
+name: SrumECmd
+exe: SrumECmd.exe
+wave: 3
+select: ['(^|/)Windows/System32/sru/SRUDB\.dat$']
+also: ['(^|/)Windows/System32/sru/', '(^|/)Windows/System32/config/SOFTWARE(\.LOG\d)?$']
+mode: file
+args: ["-f", "{input}", "-r", "{input_dir}/../config/SOFTWARE", "--csv", "{out}"]
+outputs:
+  - match: 'NetworkUsages'
+    table: srum_network_usage
+    events:
+      - {time: Timestamp, type: "Network usage", path: ExeInfo, user: UserName, description: "sent {BytesSent}, received {BytesReceived}"}

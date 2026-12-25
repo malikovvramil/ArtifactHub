@@ -1,0 +1,4 @@
+/* The tabs of the group chosen in the header. */
+.subnav { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px 12px; border-bottom: 1px solid var(--line); }
+.subnav button { border-color: transparent; background: none; padding: 1px 8px; }
+.subnav button.selected { border-color: var(--accent); color: var(--accent); }

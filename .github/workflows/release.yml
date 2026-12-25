@@ -1,0 +1,197 @@
+name: release
+
+# Built here, not on a developer's machine, so the programs carry no personal paths
+# and anyone can see what they were made from. The packed zip is then tried as a new
+# user would: unpack, run get-tools.ps1, run the programs. Only a tag publishes, from a
+# second job: the one that runs downloaded tools can not write to the repository.
+on:
+  push:
+    tags: ["v*"]
+    branches: [release-test]
+
+permissions:
+  contents: read
+
+env:
+  NAME: ArtifactHub-${{ github.ref_name }}-windows-x64
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # The C++ runtime goes into the programs: nothing to install before they start.
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: rustup update stable --no-self-update
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-static-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: npm --prefix ui ci
+      - run: npm --prefix ui run build
+      - run: cargo build --release --workspace --locked
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "$env:NAME\tools", "$env:NAME\docs" | Out-Null
+          Copy-Item target\release\artifacthub.exe, target\release\ah.exe, get-tools.ps1, README.md, LICENSE, THIRD-PARTY-NOTICES.md $env:NAME
+          Copy-Item docs\USAGE.md "$env:NAME\docs"
+          Set-Content "$env:NAME\tools\PUT-TOOLS-HERE.txt" "Run get-tools.ps1, or see README.md, 'Tools you download yourself'."
+          foreach ($exe in "$env:NAME\artifacthub.exe", "$env:NAME\ah.exe") {
+            if (Select-String -LiteralPath $exe -Pattern 'vcruntime140[_0-9]*\.dll|msvcp140[_0-9]*\.dll' -Quiet) { throw "$exe still needs the C++ runtime" }
+          }
+          Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"
+          $hash = (Get-FileHash "$env:NAME.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:NAME.zip`n" | Set-Content -NoNewline "$env:NAME.zip.sha256"
+
+      # Handed over before anything downloaded has run, so that nothing can change it.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-zip
+          path: |
+            ${{ env.NAME }}.zip
+            ${{ env.NAME }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      # Into the checkout, so that the tests which need a tool really run.
+      - name: Tools for the tests
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\get-tools.ps1
+          if ($LASTEXITCODE) { throw 'get-tools.ps1 failed' }
+      # For the capture tests. Without it they say they were skipped, so a failed install
+      # does not stop a release.
+      - name: Wireshark
+        continue-on-error: true
+        timeout-minutes: 10
+        run: choco install wireshark -y --no-progress
+      - run: cargo test --release --workspace --locked
+
+      - name: Try the zip as a new user would
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath "$env:NAME.zip" -DestinationPath C:\try
+          $app = "C:\try\$env:NAME"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$app\get-tools.ps1"
+          if ($LASTEXITCODE) { throw 'get-tools.ps1 failed' }
+          # Explorer viewers too, and a list of every file that the publisher did not sign.
+          $again = (powershell -NoProfile -ExecutionPolicy Bypass -File "$app\get-tools.ps1" -Gui | Out-String)
+          $again
+          if ($LASTEXITCODE) { throw 'get-tools.ps1 -Gui failed' }
+          if ($again -match 'downloading it again') { throw 'a tool just downloaded did not pass when checked again' }
+          Get-ChildItem "$app\tools\ez" -Recurse -Include *.exe, *.dll | ForEach-Object {
+            $sig = Get-AuthenticodeSignature -LiteralPath $_.FullName
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=ZimTech LLC,*') {
+              "not ZimTech | $($_.FullName.Substring("$app\tools\ez".Length)) | $($sig.Status)"
+            }
+          }
+
+          # Made-up files under the names the tools look for, and one ordinary signed program.
+          $evidence = 'C:\evidence\disk'
+          $files = '$MFT', '$Extend\$J', 'Windows\Prefetch\DEMO.EXE-1234ABCD.pf', 'Windows\appcompat\Programs\Amcache.hve',
+            'Windows\appcompat\Programs\RecentFileCache.bcf', 'Windows\System32\config\SYSTEM', 'Windows\System32\config\SOFTWARE',
+            'Users\alice\NTUSER.DAT', 'Users\alice\AppData\Local\Microsoft\Windows\UsrClass.dat', 'Windows\System32\winevt\Logs\Security.evtx',
+            'Users\alice\AppData\Roaming\Microsoft\Windows\Recent\demo.lnk',
+            'Users\alice\AppData\Roaming\Microsoft\Windows\Recent\AutomaticDestinations\1b4dd67f29cb1962.automaticDestinations-ms',
+            '$Recycle.Bin\S-1-5-21-1-2-3-1001\$IABC123.txt', 'Users\alice\AppData\Local\ConnectedDevicesPlatform\L.alice\ActivitiesCache.db',
+            'Windows\System32\sru\SRUDB.dat', 'Windows\System32\LogFiles\SUM\Current.mdb',
+            'Users\alice\AppData\Local\Google\Chrome\User Data\Default\History'
+          foreach ($file in $files) {
+            $path = Join-Path $evidence $file
+            New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
+            Set-Content -LiteralPath $path -Value ('made-up file for a test run ' * 40)
+          }
+          New-Item -ItemType Directory -Force -Path "$evidence\Users\alice\Downloads" | Out-Null
+          Copy-Item C:\Windows\System32\notepad.exe "$evidence\Users\alice\Downloads\notepad-copy.exe"
+
+          # The files are made up, so some parsers rightly fail on them: exit code 3.
+          $said = (& "$app\ah.exe" $evidence C:\evidence\case | Out-String)
+          $said
+          if ($LASTEXITCODE -notin 0, 3) { throw 'the disk run failed' }
+          if ($said -match '(not found|signature check failed), skipped') { throw 'a tool did not run' }
+          if ($said -notmatch '(?m)^file_hashes: [1-9]' -or $said -notmatch '(?m)^timeline events: \d') { throw 'the disk run did not finish' }
+          $logs = Get-ChildItem C:\evidence\case\output -Recurse -Filter tool.log
+          if ($logs | Select-String -Pattern 'You must install or update \.NET') { throw 'a tool is without its .NET runtime' }
+          $status = Get-Content C:\evidence\case\tools.lock.json -Raw | ConvertFrom-Json
+          $names = @($status.PSObject.Properties.Name)
+          $unsigned = @($names | Where-Object { -not $status.$_.signed })
+          "tools found: $($names.Count), refused: $($unsigned.Count)"
+          if ($names.Count -lt 15 -or $unsigned.Count) { throw "tools refused: $($unsigned -join ', ')" }
+          # get-tools.ps1 noted the unsigned libraries, and the app read what it noted.
+          foreach ($name in $names) {
+            $files = @($status.$name.files)
+            if (-not $files.Count) { throw "$name has no record of its files" }
+            if ($files | Where-Object { $_.check -eq 'unsigned, no download record' }) { throw "$name has a library with no download record" }
+          }
+
+          # Volatility and the two rule engines must run from what was downloaded.
+          New-Item -ItemType Directory -Force -Path C:\evidence\mem, C:\cases | Out-Null
+          Set-Content C:\evidence\mem\fake.mem ('not memory ' * 100000)
+          $ErrorActionPreference = 'Continue'
+          $said = (& "$app\ah.exe" memory C:\evidence\mem\fake.mem C:\cases\mem info 2>&1 | Out-String)
+          $ErrorActionPreference = 'Stop'
+          $said
+          if ($said -notmatch 'Volatility 3 Framework') { throw 'Volatility did not run' }
+          & "$app\ah.exe" yara C:\evidence\case
+          if ($LASTEXITCODE) { throw 'YARA did not run' }
+          & "$app\ah.exe" sigma C:\evidence\case
+          if ($LASTEXITCODE) { throw 'Sigma did not run' }
+
+  publish:
+    needs: windows
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-zip
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $hash = (Get-Content "$env:NAME.zip.sha256").Split(' ')[0]
+          Set-Content notes.md @"
+          Windows 10 or 11, 64-bit.
+
+          1. Unzip.
+          2. In the unzipped folder run ``powershell -ExecutionPolicy Bypass -File .\get-tools.ps1`` to download the forensic tools.
+          3. Start ``artifacthub.exe``.
+
+          - The tools need the .NET Desktop Runtime; the script says which and how to install it. Packet captures also need Wireshark.
+          - The programs are **not code-signed**, so Windows SmartScreen or an antivirus may warn.
+          - Built and tried by GitHub Actions from this tag. SHA-256 of the zip: ``$hash``
+          "@
+          gh release create $env:TAG "$env:NAME.zip" "$env:NAME.zip.sha256" --title "ArtifactHub $env:TAG" --notes-file notes.md --verify-tag
