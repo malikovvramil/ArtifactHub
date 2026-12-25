@@ -1,3 +1,6 @@
+// Fixed-size records are read with chunks_exact(n); as_chunks::<n>() would not read better.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 pub mod ad1;
 pub mod auto;
 pub mod added;

@@ -385,11 +385,13 @@ fn order(query: &Query, name: &str, filter: &Filter) -> String {
 
 /// The whole filtered timeline in screen order, cut into `slices` equal parts: the number of rows,
 /// and for each part what kinds of event it holds (slice, artifact, event type, log channel).
+#[allow(clippy::type_complexity)] // the tuple is described above
 pub fn overview(case: &Case, filter: &Filter, slices: i64) -> Result<(i64, Vec<(i64, String, String, String)>)> {
     overview_of(case, "events", filter, slices)
 }
 
 /// The same for "events" or for every computer's events.
+#[allow(clippy::type_complexity)] // as overview
 pub fn overview_of(case: &Case, name: &str, filter: &Filter, slices: i64) -> Result<(i64, Vec<(i64, String, String, String)>)> {
     let query = prepare(case, name, filter)?;
     let total = count(case, &query)?;
@@ -550,8 +552,9 @@ fn html(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// One quoted value of a CSV meant to be opened in a spreadsheet: every export uses this.
 pub(crate) fn csv_cell(text: &str) -> String {
-    // A leading = + - @ would run as a formula in a spreadsheet.
+    // A leading = + - @ would run as a formula; a tab or return before one is skipped over.
     let guard = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
     format!("\"{guard}{}\"", text.replace('"', "\"\""))
 }
@@ -575,8 +578,10 @@ pub fn report(case: &Case) -> Result<std::path::PathBuf> {
     let mut out = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>ArtifactHub report</title><style>body{font:14px Segoe UI,sans-serif;margin:32px}\
          table{border-collapse:collapse;margin-bottom:32px}td,th{border:1px solid #999;padding:4px 8px;text-align:left;vertical-align:top;word-break:break-word}</style>");
-    let evidence: String = case.db.query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get(0)).unwrap_or_default();
-    write!(out, "<h1>Findings</h1><p>Evidence: {}<br>All times are UTC. {} tagged events.</p>", html(&evidence), findings.total)?;
+    header(case, &mut out)?;
+    inputs_table(case, &mut out)?;
+    programs_table(case, &mut out)?;
+    write!(out, "<h2>Findings</h2><p>All times are UTC. {} tagged events.</p>", findings.total)?;
     for (title, data) in [("Tagged events", &findings), ("Tool runs", &jobs)] {
         write!(out, "<h2>{title}</h2><table><tr>")?;
         for c in &data.columns {
@@ -590,6 +595,7 @@ pub fn report(case: &Case) -> Result<std::path::PathBuf> {
         }
         out.push_str("</tr></table>");
     }
+    extraction_check(case, &mut out)?;
     std::fs::write(dir.join("report.html"), out)?;
     let line = |cells: Vec<&str>| cells.into_iter().map(csv_cell).collect::<Vec<_>>().join(",") + "\r\n";
     let mut csv = line(findings.columns.iter().map(String::as_str).collect());
@@ -600,9 +606,174 @@ pub fn report(case: &Case) -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+/// Whose case the report is about, and what it was made from.
+fn header(case: &Case, out: &mut String) -> Result<()> {
+    let details = crate::case::details(&case.folder);
+    let folder = crate::computers::root_of(&case.folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = if details.name.trim().is_empty() { folder } else { details.name };
+    let info = |key: &str| case.db.query_row("SELECT value FROM info WHERE key = ?", [key], |r| r.get::<_, String>(0)).unwrap_or_default();
+    let now: String = case.db.query_row("SELECT strftime(now() AT TIME ZONE 'UTC', '%Y-%m-%d %H:%M:%S')", [], |r| r.get(0))?;
+    write!(out, "<h1>{}</h1><table>", html(&name))?;
+    for (label, value) in [
+        ("Case number", details.number),
+        ("Examiner", details.examiner),
+        ("Evidence", info("evidence")),
+        ("Report made (UTC)", now),
+        ("Made with", format!("ArtifactHub {}", env!("CARGO_PKG_VERSION"))),
+    ] {
+        write!(out, "<tr><th>{label}</th><td>{}</td></tr>", html(&value))?;
+    }
+    out.push_str("</table>");
+    let interrupted = info("interrupted");
+    if !interrupted.is_empty() {
+        write!(
+            out,
+            "<p><strong>A load of results into this case did not finish. On {} UTC the timeline was rebuilt from what had been \
+             loaded, so results may be missing.</strong></p>",
+            html(&interrupted)
+        )?;
+    }
+    Ok(())
+}
+
+/// The hashes of what was read, and whether they are the ones stored in the image.
+fn inputs_table(case: &Case, out: &mut String) -> Result<()> {
+    let mut stmt = case.db.prepare(
+        "SELECT kind, path, CAST(size AS VARCHAR), sha256, md5, sha1, stored_md5, stored_sha1, note FROM inputs ORDER BY kind, path",
+    )?;
+    let rows = stmt.query_map([], |r| (0..9).map(|i| r.get::<_, Option<String>>(i)).collect::<duckdb::Result<Vec<_>>>())?;
+    let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    out.push_str("<h2>Evidence integrity</h2>");
+    if rows.is_empty() {
+        out.push_str("<p>No hash of an input is recorded in this case.</p>");
+        return Ok(());
+    }
+    out.push_str("<table><tr><th>Input</th><th>Path</th><th>Bytes</th><th>SHA-256</th><th>MD5</th><th>Check</th></tr>");
+    for row in rows {
+        let cell = |i: usize| row[i].as_deref().unwrap_or("");
+        let (path, sha256, md5, sha1, stored_md5, stored_sha1) = (cell(1), cell(3), cell(4), cell(5), cell(6), cell(7));
+        let mut check = Vec::new();
+        for (kind, stored, got) in [("MD5", stored_md5, md5), ("SHA-1", stored_sha1, sha1)] {
+            if !stored.is_empty() && !sha256.is_empty() {
+                check.push(match stored == got {
+                    true => format!("{kind} matches the one stored in the image ({stored})"),
+                    false => format!("{kind} DIFFERS from the one stored in the image ({stored})"),
+                });
+            }
+        }
+        if sha256.is_empty() {
+            check.push(if cell(8).is_empty() { "not computed".to_string() } else { cell(8).to_string() });
+        } else if check.is_empty() && path.to_ascii_lowercase().ends_with(".e01") {
+            check.push("the image stores no hash to compare with".to_string());
+        }
+        out.push_str("<tr>");
+        for value in [cell(0), path, cell(2), sha256, md5, &check.join("; ")] {
+            write!(out, "<td>{}</td>", html(value))?;
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</table>");
+    Ok(())
+}
+
+/// The programs that made the results, told apart by their SHA-256.
+fn programs_table(case: &Case, out: &mut String) -> Result<()> {
+    // The names are those of the last disk run; other programs are told by what they ran for.
+    let lock: serde_json::Value =
+        std::fs::read(case.folder.join("tools.lock.json")).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+    let name = |sha256: &str| {
+        lock.as_object().into_iter().flatten().find(|(_, tool)| tool["sha256"] == sha256).map(|(name, _)| name.clone())
+    };
+    let mut stmt = case.db.prepare(
+        "SELECT exe_sha256, string_agg(DISTINCT tool, ', ' ORDER BY tool) FROM jobs WHERE exe_sha256 <> '' GROUP BY 1 ORDER BY 2",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    out.push_str("<h2>Programs used</h2><table><tr><th>Program</th><th>SHA-256</th><th>Used for</th></tr>");
+    for (sha256, used) in rows {
+        write!(out, "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", html(&name(&sha256).unwrap_or_default()), html(&sha256), html(&used))?;
+    }
+    out.push_str("</table>");
+    Ok(())
+}
+
+/// Whether what was taken out of the evidence is what the image says it holds (AD1 keeps an
+/// MD5 of each file), and what could not be taken out at all.
+fn extraction_check(case: &Case, out: &mut String) -> Result<()> {
+    let (compared, differing): (i64, i64) = case.db.query_row(
+        "SELECT count(md5_ok), count(*) FILTER (WHERE md5_ok = false) FROM extracted",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    write!(out, "<h2>Extraction check</h2><p>{compared} extracted files compared with an MD5 recorded in the image, {differing} differ.</p>")?;
+    let mut stmt = case.db.prepare(
+        "SELECT source_path, CASE WHEN md5_ok = false THEN 'MD5 differs from the one recorded in the image' ELSE error END
+         FROM extracted WHERE md5_ok = false OR error IS NOT NULL ORDER BY md5_ok NULLS LAST, source_path LIMIT 1000",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    if !rows.is_empty() {
+        out.push_str("<table><tr><th>File</th><th>Problem</th></tr>");
+        for (path, problem) in rows {
+            write!(out, "<tr><td>{}</td><td>{}</td></tr>", html(&path), html(&problem))?;
+        }
+        out.push_str("</table>");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_tells_of_files_that_differ_from_the_image() {
+        let dir = std::env::temp_dir().join(format!("ah-report-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        case.db
+            .execute_batch(
+                "INSERT INTO extracted VALUES ('good.evtx', 'a', 'x', true, NULL), ('<bad>.evtx', 'b', 'y', false, NULL),
+                   ('gone.pf', 'c', NULL, NULL, 'could not be read');",
+            )
+            .unwrap();
+        let written = std::fs::read_to_string(report(&case).unwrap().join("report.html")).unwrap();
+        assert!(written.contains("2 extracted files compared with an MD5 recorded in the image, 1 differ."));
+        assert!(written.contains("&lt;bad&gt;.evtx") && written.contains("could not be read"));
+        assert!(!written.contains("good.evtx"));
+        drop(case);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_report_opens_with_the_case_and_the_hashes_of_its_inputs() {
+        let dir = std::env::temp_dir().join(format!("ah-report-head-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        let said = crate::case::Details { name: "Made <up>".into(), number: "7/2026".into(), examiner: "A. Nobody".into() };
+        crate::case::save_details(&dir, &said).unwrap();
+        let hash = crate::evidence::InputHash {
+            size: 7,
+            sha256: "aa11".into(),
+            md5: "bb22".into(),
+            sha1: None,
+            stored_md5: Some("cc33".into()),
+            stored_sha1: None,
+        };
+        case.note_input("disk", std::path::Path::new("made.E01"), Some(&hash), "").unwrap();
+        case.note_input("memory", std::path::Path::new("made.mem"), None, "not hashed yet").unwrap();
+        case.db
+            .execute_batch("INSERT INTO jobs VALUES ('d-1', 'made_tool', 'dd44', 'd.exe', 'ok', 0, now(), now(), '')")
+            .unwrap();
+        let written = std::fs::read_to_string(report(&case).unwrap().join("report.html")).unwrap();
+        for part in [
+            "Made &lt;up&gt;", "7/2026", "A. Nobody", "aa11", "bb22", "MD5 DIFFERS from the one stored in the image (cc33)",
+            "not hashed yet", "dd44", "made_tool",
+        ] {
+            assert!(written.contains(part), "{part}");
+        }
+        drop(case);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_strip_follows_the_order_of_the_page() {
@@ -622,7 +793,10 @@ mod tests {
 
     #[test]
     fn formulas_and_markup_are_neutralised() {
-        assert_eq!(csv_cell("=1+1"), "\"'=1+1\"");
+        for start in ["=", "+", "-", "@", "\t", "\r"] {
+            assert_eq!(csv_cell(&format!("{start}1")), format!("\"'{start}1\""));
+        }
+        assert_eq!(csv_cell("a=\"b\""), "\"a=\"\"b\"\"\"");
         assert_eq!(html("<b>&"), "&lt;b&gt;&amp;");
     }
 

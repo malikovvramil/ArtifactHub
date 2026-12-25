@@ -132,7 +132,7 @@ fn take_all(case: &Case, sources: &[PathBuf], progress: Progress, adding: &mut A
                 } else if entry.file_type().is_file() {
                     let name = format!("{root}/{}", slashed(&safe_relpath(&rel.to_string_lossy())));
                     take(case, entry.path(), &source.join(rel), &name, adding)?;
-                    if adding.added.files % 100 == 0 {
+                    if adding.added.files.is_multiple_of(100) {
                         progress(&format!("Adding: {} files", adding.added.files));
                     }
                 } else {

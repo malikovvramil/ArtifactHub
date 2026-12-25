@@ -301,6 +301,8 @@ impl Db {
 
     /// Put the long values these rows point to in their place.
     pub fn resolve(&mut self, table: &Table, rows: &mut [Vec<Value>]) -> Result<usize> {
+        // For each long value: its size, and its pieces by offset.
+        #[allow(clippy::type_complexity)]
         let mut wanted: HashMap<u64, (usize, Vec<(usize, Vec<u8>)>)> = HashMap::new();
         for value in rows.iter().flatten() {
             if let Value::Long(id) = value {
@@ -481,12 +483,14 @@ fn lz4(data: &[u8], size: usize) -> Option<Vec<u8>> {
     // A length of 15 is continued in further bytes, the last one below 255.
     let length = |at: &mut usize, start: u8| -> Option<usize> {
         let mut total = usize::from(start);
-        while start == 15 {
-            let more = *data.get(*at)?;
-            *at += 1;
-            total += usize::from(more);
-            if more != 255 {
-                break;
+        if start == 15 {
+            loop {
+                let more = *data.get(*at)?;
+                *at += 1;
+                total += usize::from(more);
+                if more != 255 {
+                    break;
+                }
             }
         }
         Some(total)

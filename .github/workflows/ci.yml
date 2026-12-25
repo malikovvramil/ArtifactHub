@@ -35,6 +35,9 @@ jobs:
       - run: npm --prefix ui ci
       - run: npm --prefix ui run build
       - run: cargo test --release --workspace
+      # Warnings are shown, not fatal: a newer compiler brings new lints.
+      - run: rustup component add clippy
+      - run: cargo clippy --release --workspace --all-targets
       # Saved after a failed run too: a first build is the slow part.
       - uses: actions/cache/save@v4
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'

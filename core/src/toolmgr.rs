@@ -1,11 +1,11 @@
 //! Find the EZ tools, verify their signatures and hash them.
+use crate::signature;
 use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use walkdir::WalkDir;
 
 const SIGNER: &str = "CN=ZimTech LLC,";
@@ -66,31 +66,11 @@ pub fn find(names: &[String]) -> HashMap<String, PathBuf> {
     found
 }
 
-fn signatures(paths: &[PathBuf], signer: &str) -> Result<HashMap<String, bool>> {
-    let script = format!(
-        "$input | ForEach-Object {{ $s = Get-AuthenticodeSignature -LiteralPath $_; \
-         \"$($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject.StartsWith('{signer}'))|$_\" }}"
-    );
-    let mut child = hidden(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
-        .env_remove("PSModulePath")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let input: String = paths.iter().map(|p| format!("{}\r\n", p.display())).collect();
-    child.stdin.take().expect("piped").write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.split_once('|'))
-        .map(|(ok, path)| (path.trim().to_string(), ok == "True"))
-        .collect())
-}
-
-/// Whether a file carries a valid signature of this publisher, given as its subject starts.
+/// Whether a file carries a valid signature of its own from this publisher, given as
+/// "CN=name,". Windows' verifier is asked directly, so nothing goes online.
 pub fn signed_by(path: &Path, signer: &str) -> Result<bool> {
-    let signed = signatures(&[path.to_path_buf()], signer)?;
-    Ok(signed.get(&path.display().to_string()).copied().unwrap_or(false))
+    let found = signature::check(path);
+    Ok(found.status == "valid" && found.signer == signer.trim_start_matches("CN=").trim_end_matches(','))
 }
 
 pub fn sha256(path: &Path) -> Result<String> {
@@ -99,20 +79,36 @@ pub fn sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// The files a tool loads as code: itself, every DLL beside it (a .NET program takes its own
+/// from there) and the plugins that RECmd and the viewers load from `Plugins` and below.
+fn loaded(exe: &Path) -> Result<Vec<PathBuf>> {
+    let folder = exe.parent().unwrap_or(exe);
+    let mut files = vec![exe.to_path_buf()];
+    for (from, depth) in [(folder.to_path_buf(), 1), (folder.join("Plugins"), usize::MAX)] {
+        if !from.is_dir() {
+            continue;
+        }
+        // Links are followed, as the program that loads these follows them.
+        for entry in WalkDir::new(from).min_depth(1).max_depth(depth).follow_links(true) {
+            let path = entry?.into_path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub fn resolve(names: &[String]) -> Result<HashMap<String, Status>> {
-    let found = find(names);
-    // A .NET apphost loads the DLL beside it, so that file must be signed too.
-    let targets: Vec<PathBuf> = found
-        .values()
-        .flat_map(|exe| [exe.clone(), exe.with_extension("dll")])
-        .filter(|p| p.exists())
-        .collect();
-    let signed = signatures(&targets, SIGNER)?;
-    let ok = |p: &Path| signed.get(&p.display().to_string()).copied().unwrap_or(false);
+    // Tools in one folder share their DLLs, which are checked once.
+    let mut checked: HashMap<PathBuf, bool> = HashMap::new();
+    let mut ok = |file: &PathBuf| {
+        *checked.entry(file.clone()).or_insert_with(|| signed_by(file, SIGNER).unwrap_or(false))
+    };
     let mut result = HashMap::new();
-    for (name, path) in found {
-        let dll = path.with_extension("dll");
-        let trusted = ok(&path) && (!dll.exists() || ok(&dll));
+    for (name, path) in find(names) {
+        // A folder that can not be listed may hold anything.
+        let trusted = loaded(&path).is_ok_and(|files| files.iter().all(&mut ok));
         let hash = sha256(&path)?;
         result.insert(name, Status { path, signed: trusted, sha256: hash });
     }
@@ -134,5 +130,45 @@ mod home_tests {
         std::fs::create_dir(bin.join("tools")).unwrap();
         assert_eq!(home_of(&exe), bin);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+
+    #[test]
+    fn dlls_beside_a_tool_and_in_its_plugins_count_as_loaded() {
+        let root = std::env::temp_dir().join(format!("ah-loaded-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Plugins").join("more")).unwrap();
+        std::fs::create_dir_all(root.join("Maps")).unwrap();
+        for file in ["a.exe", "a.dll", "b.DLL", "a.json", "Plugins/p.dll", "Plugins/more/q.dll", "Maps/x.dll"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let mut found = loaded(&root.join("a.exe")).unwrap();
+        found.sort();
+        let mut expected: Vec<PathBuf> =
+            ["a.exe", "a.dll", "b.DLL", "Plugins/p.dll", "Plugins/more/q.dll"].iter().map(|f| root.join(f)).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_signed_tool_is_known_in_a_folder_with_any_name() {
+        // Only where the tools are installed; an unsigned file is refused everywhere.
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let signed = WalkDir::new(tools).into_iter().filter_map(|e| e.ok()).find(|e| e.file_name() == "SBECmd.exe");
+        let dir = std::env::temp_dir().join(format!("ah-tool-\u{e9}\u{259}\u{4e2d}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("SBECmd.exe");
+        std::fs::write(&exe, "not a program").unwrap();
+        assert!(!signed_by(&exe, SIGNER).unwrap());
+        if let Some(signed) = signed {
+            std::fs::copy(signed.path(), &exe).unwrap();
+            assert!(signed_by(&exe, SIGNER).unwrap());
+            assert!(!signed_by(&exe, "CN=Somebody Else,").unwrap());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -163,7 +163,7 @@ const BINARY: [&str; 3] = ["$MACHINE.ACC", "DPAPI_SYSTEM", "NL$KM"];
 /// The secret as text when it reads as text (UTF-16), else as hex. Random bytes decode to
 /// all sorts of scripts, so only the common ones count as text.
 fn readable(name: &str, secret: &[u8]) -> String {
-    if secret.len() % 2 == 0 && !BINARY.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+    if secret.len().is_multiple_of(2) && !BINARY.iter().any(|b| b.eq_ignore_ascii_case(name)) {
         let text = utf16(secret);
         let text = text.trim_end_matches('\0');
         let common = |c: char| matches!(c, ' '..='~' | '\u{a0}'..='\u{5ff}' | '\t' | '\r' | '\n');

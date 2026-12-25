@@ -223,7 +223,7 @@ pub(crate) fn after_prefix(name: &str, prefix: &str) -> Option<String> {
 pub(crate) fn as_text(data: &[u8]) -> Option<String> {
     let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| from([c[0], c[1]])).collect();
-        String::from_utf16(&units).ok().filter(|_| bytes.len() % 2 == 0)
+        String::from_utf16(&units).ok().filter(|_| bytes.len().is_multiple_of(2))
     };
     let plain = |text: String| {
         let text = text.trim_end_matches('\0');

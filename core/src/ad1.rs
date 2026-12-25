@@ -1,7 +1,7 @@
 //! Read-only reader for AccessData AD1 logical images.
 //! Format knowledge adapted from ad1-viewer (MIT), Copyright (c) 2026 Animesh Roy,
 //! https://github.com/anir0y/ad1-viewer
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use flate2::read::ZlibDecoder;
 use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
@@ -125,8 +125,13 @@ impl Ad1 {
     }
 
     pub fn copy_to(&self, entry: &Entry, out: &mut impl Write) -> Result<()> {
-        if entry.is_dir || entry.chunks == 0 {
+        if entry.is_dir {
             return Ok(());
+        }
+        // Less than the image says is a damaged file, not a shorter one.
+        let short = |got: u64| anyhow!("the file is cut short: {got} of {} bytes could be read", entry.size);
+        if entry.chunks == 0 {
+            return if entry.size == 0 { Ok(()) } else { Err(short(0)) };
         }
         let desc = Self::abs(entry.chunks);
         let Some(count) = self.u64(desc) else { bail!("bad chunk table") };
@@ -143,6 +148,9 @@ impl Ad1 {
                 bail!("file is larger than the image says");
             }
             out.write_all(&buffer)?;
+        }
+        if written < entry.size {
+            return Err(short(written));
         }
         Ok(())
     }
@@ -161,6 +169,35 @@ mod tests {
         image[start + 0x28..start + 0x2c].copy_from_slice(&kind.to_le_bytes());
         image[start + 0x2c..start + 0x30].copy_from_slice(&(name.len() as u32).to_le_bytes());
         image[start + 0x30..start + 0x30 + name.len()].copy_from_slice(name.as_bytes());
+    }
+
+    #[test]
+    fn a_file_that_decompresses_short_is_an_error() {
+        let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        packed.write_all(b"made up").unwrap();
+        let packed = packed.finish().unwrap();
+        // A chunk table at 0x100 with one chunk at 0x140.
+        let at = BASE as usize;
+        let mut image = vec![0u8; at + 0x140 + packed.len()];
+        image[..15].copy_from_slice(b"ADSEGMENTEDFILE");
+        image[0x28..0x30].copy_from_slice(&BASE.to_le_bytes());
+        image[at..at + 14].copy_from_slice(b"ADLOGICALIMAGE");
+        image[at + 0x100..at + 0x108].copy_from_slice(&1u64.to_le_bytes());
+        image[at + 0x108..at + 0x110].copy_from_slice(&0x140u64.to_le_bytes());
+        image[at + 0x140..].copy_from_slice(&packed);
+        let path = std::env::temp_dir().join(format!("ah-short-{}.ad1", std::process::id()));
+        std::fs::write(&path, image).unwrap();
+        let image = Ad1::open(&path).unwrap();
+        let copy = |size, chunks| {
+            let entry = Entry { path: "a.txt".into(), is_dir: false, size, meta: 0, chunks };
+            let mut out = Vec::new();
+            image.copy_to(&entry, &mut out).map(|()| out).map_err(|e| e.to_string())
+        };
+        assert_eq!(copy(7, 0x100).unwrap(), b"made up");
+        assert_eq!(copy(20, 0x100).unwrap_err(), "the file is cut short: 7 of 20 bytes could be read");
+        assert!(copy(3, 0).is_err() && copy(0, 0).unwrap().is_empty());
+        drop(image);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

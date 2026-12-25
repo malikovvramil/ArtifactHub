@@ -25,7 +25,7 @@ pub fn columns(case: &Case, table: &str) -> Result<Vec<String>> {
 pub fn tool_tables(case: &Case) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
         "SELECT table_name FROM information_schema.tables WHERE table_catalog = current_database() AND table_name NOT IN \
-         ('info','files','extracted','jobs','outputs','events','tags','kept_tags','samples','indicators','ti_results') ORDER BY 1",
+         ('info','files','extracted','jobs','outputs','events','tags','kept_tags','samples','indicators','ti_results','inputs') ORDER BY 1",
     )?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -172,7 +172,9 @@ fn restore_tags(case: &Case) -> Result<()> {
 
 /// Show evidence paths instead of the case's extracted copies. The CSVs keep the originals.
 pub fn relativise_sources(case: &Case) -> Result<()> {
-    let prefix = format!("{}{}extracted{}", case.folder.display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+    // Tools read the copies where the run made them, which is not where they are kept.
+    let prefixes = ["extracted", crate::engine::NEW_COPIES]
+        .map(|folder| format!("{}{sep}{folder}{sep}", case.folder.display(), sep = std::path::MAIN_SEPARATOR));
     for table in tool_tables(case)? {
         for column in columns(case, &table)? {
             // Reading the extracted copy updates its access time, so that value is not evidence.
@@ -182,10 +184,12 @@ pub fn relativise_sources(case: &Case) -> Result<()> {
             if ["SourceFile", "SourceFilename", "SourceName", "HivePath"].contains(&column.as_str()) {
                 let (t, c) = (quote(&table), quote(&column));
                 // Drop "<case>\extracted\<tool id>\".
-                case.db.execute(
-                    &format!("UPDATE {t} SET {c} = regexp_replace(substr({c}, length(?) + 1), '^[^\\\\/]+[\\\\/]', '') WHERE starts_with({c}, ?)"),
-                    params![prefix, prefix],
-                )?;
+                for prefix in &prefixes {
+                    case.db.execute(
+                        &format!("UPDATE {t} SET {c} = regexp_replace(substr({c}, length(?) + 1), '^[^\\\\/]+[\\\\/]', '') WHERE starts_with({c}, ?)"),
+                        params![prefix, prefix],
+                    )?;
+                }
             }
         }
     }
@@ -273,6 +277,11 @@ fn template(text: &str, known: &[String], values: &mut Vec<String>) -> String {
 /// must never point at a row that is no longer the one it was made from.
 pub fn clear_events(case: &Case) -> Result<()> {
     crate::gate::set_incomplete(&case.folder, true);
+    case.transaction(|| set_aside_events(case))
+}
+
+/// `clear_events` as part of a load's own transaction.
+pub fn set_aside_events(case: &Case) -> Result<()> {
     // Event ids change on every run, so remember tags by what the event says.
     // If a run is interrupted, tags stay in kept_tags and are restored by the next one.
     case.db.execute_batch(
@@ -280,10 +289,15 @@ pub fn clear_events(case: &Case) -> Result<()> {
            description VARCHAR, tag VARCHAR, note VARCHAR, created_at TIMESTAMP);
          INSERT INTO kept_tags SELECT e.ts_utc, e.event_type, e.artifact, e.path, e.description, t.tag, t.note, t.created_at
            FROM tags t JOIN events e ON e.id = t.event_id;
-         BEGIN; DELETE FROM events; DELETE FROM tags; COMMIT;",
+         DELETE FROM events; DELETE FROM tags;",
     )?;
     Ok(())
 }
+
+/// Rows that go on the timeline. The zero dates of Windows, OLE, Unix and FAT mean "no time";
+/// every other one stays, however old: a timestomped file is what an examiner looks for.
+const REAL_TIME: &str = "ts IS NOT NULL AND ts > TIMESTAMP '1601-01-02' \
+     AND ts NOT IN (TIMESTAMP '1899-12-30', TIMESTAMP '1970-01-01', TIMESTAMP '1980-01-01')";
 
 pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
     clear_events(case)?;
@@ -311,7 +325,7 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
                     "INSERT INTO events SELECT nextval('event_id'), ts, {kind}, ?, {user}, {path}, \
                      coalesce(nullif(regexp_replace({description}, '^\\s+$', ''), ''), {path}, ''), ?, rid \
                      FROM (SELECT rowid AS rid, try_cast({time} AS TIMESTAMP) AS ts, * FROM {table}) \
-                     WHERE ts IS NOT NULL AND ts > TIMESTAMP '1980-01-01'",
+                     WHERE {REAL_TIME}",
                     user = match known.iter().any(|c| c == "User") {
                         true => format!("coalesce(nullif({}, ''), \"User\")", column(&event.user)),
                         false => column(&event.user),
@@ -336,6 +350,23 @@ pub fn build_events(case: &Case, tools: &[Tool]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_times_stay_on_the_timeline_and_zero_dates_do_not() {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let kept: String = db
+            .query_row(
+                &format!(
+                    "SELECT string_agg(CAST(year(ts) AS VARCHAR), ',' ORDER BY ts) FROM (SELECT CAST(t AS TIMESTAMP) AS ts FROM \
+                     (VALUES ('1601-01-01'), ('1899-12-30'), ('1970-01-01'), ('1980-01-01'), (NULL), \
+                     ('1970-01-01 00:00:01'), ('1975-06-01'), ('2020-09-19')) v(t)) WHERE {REAL_TIME}"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "1970,1975,2020");
+    }
 
     #[test]
     fn rows_are_attributed_to_users() {

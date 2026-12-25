@@ -2,6 +2,8 @@
 //! without mounting anything. Nothing is ever written to the image.
 mod fat;
 mod vhdx;
+#[cfg(test)]
+mod ntfs_tests;
 
 use crate::evidence::unix_time;
 use anyhow::{anyhow, bail, Context, Result};
@@ -137,6 +139,39 @@ impl Seek for Split {
         self.at = at.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
         Ok(self.at)
     }
+}
+
+/// The bytes an input's hash is taken over, and the hashes an E01 holds of them.
+pub struct Raw {
+    pub reader: Box<dyn Read + Send>,
+    pub size: u64,
+    pub md5: Option<String>,
+    pub sha1: Option<String>,
+}
+
+/// An E01 is read as the media it holds, over all its segments, and a split raw image as its
+/// parts joined; every other file as it is.
+pub fn raw(path: &Path) -> Result<Raw> {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok(match extension.as_str() {
+        "e01" => {
+            let reader = ewf::EwfReader::open(path).map_err(|e| anyhow!("the E01 image can not be read: {e}"))?;
+            let stored = reader.stored_hashes();
+            let size = reader.total_size();
+            Raw { reader: Box::new(reader), size, md5: stored.md5.map(|h| hex(&h)), sha1: stored.sha1.map(|h| hex(&h)) }
+        }
+        "001" => {
+            let parts = Split::open(path)?;
+            let size = parts.len;
+            Raw { reader: Box::new(parts), size, md5: None, sha1: None }
+        }
+        _ => {
+            let file = File::open(path).with_context(|| format!("{} can not be opened", path.display()))?;
+            let size = file.metadata()?.len();
+            Raw { reader: Box::new(file), size, md5: None, sha1: None }
+        }
+    })
 }
 
 /// Is this a file the disk reader takes?
@@ -419,8 +454,15 @@ impl Disk {
                     continue;
                 }
             };
-            ntfs.read_upcase_table(&mut part)?;
-            walk(&mut part, &ntfs, volumes.len(), &mut files, &mut notes)?;
+            // A damaged partition is told about; the others are still read.
+            let read = ntfs
+                .read_upcase_table(&mut part)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| walk(&mut part, &ntfs, volumes.len(), &mut files, &mut notes));
+            if let Err(e) = read {
+                notes.push(format!("partition {number} is damaged and can not be read: {e:#}"));
+                continue;
+            }
             volumes.push(Volume { number, len, system: System::Ntfs { start, len, ntfs: Box::new(ntfs) } });
         }
         if volumes.is_empty() {
@@ -563,6 +605,33 @@ mod tests {
         };
         assert_eq!(content(0).unwrap(), vec![b'a'; 600]);
         assert_eq!(content(1).unwrap(), b"gone!");
+        drop(disk);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_ntfs_partition_does_not_stop_the_others() {
+        // A FAT partition, then one that starts like NTFS and has no file table behind it.
+        let mut data = vec![0u8; 102 * 512];
+        entry(&mut data[..512], 0, 1, 2, 64);
+        entry(&mut data[..512], 1, 7, 70, 32);
+        data[2 * 512..66 * 512].copy_from_slice(&floppy());
+        let boot = &mut data[70 * 512..71 * 512];
+        boot[..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[13] = 1;
+        boot[40..48].copy_from_slice(&31u64.to_le_bytes());
+        boot[48..56].copy_from_slice(&4u64.to_le_bytes());
+        boot[56..64].copy_from_slice(&8u64.to_le_bytes());
+        boot[64] = 0xF6;
+        boot[68] = 1;
+        boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let path = std::env::temp_dir().join(format!("artifacthub-damaged-{}.raw", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let disk = Disk::open(&path).unwrap();
+        assert_eq!(disk.files.len(), 3);
+        assert!(disk.notes.iter().any(|n| n.starts_with("partition 2 is damaged")), "{:?}", disk.notes);
         drop(disk);
         std::fs::remove_file(&path).unwrap();
     }

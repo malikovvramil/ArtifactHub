@@ -3,6 +3,7 @@
 use crate::case::Case;
 use crate::engine::Progress;
 use crate::files::{Opened, Viewer};
+use crate::query::csv_cell;
 use crate::{memory, stop};
 use anyhow::{bail, Context, Result};
 use duckdb::params;
@@ -74,12 +75,6 @@ fn entry_name(number: usize, path: &str) -> String {
     format!("{number:02}_{clean}")
 }
 
-fn cell(text: &str) -> String {
-    // A leading =, +, - or @ is a formula to a spreadsheet.
-    let guard = if text.starts_with(['=', '+', '-', '@']) { "'" } else { "" };
-    format!("\"{guard}{}\"", text.replace('"', "\"\""))
-}
-
 /// Write every listed file into one ZIP protected with the password above, with a list of
 /// where each came from. The files go from their source straight into the archive.
 pub fn export(case: &Case, viewer: &Mutex<Viewer>) -> Result<Zipped> {
@@ -119,7 +114,7 @@ fn write_zip(case: &Case, viewer: &Mutex<Viewer>, samples: &[Sample], out: &std:
         std::io::copy(&mut from, &mut zip).with_context(|| format!("{} could not be copied into the ZIP", sample.path))?;
         files += 1;
         let row = [name, sample.path.clone(), sample.origin.clone(), sample.size.to_string(), sample.sha256.clone()];
-        manifest.push_str(&row.map(|v| cell(&v)).join(","));
+        manifest.push_str(&row.map(|v| csv_cell(&v)).join(","));
         manifest.push_str("\r\n");
     }
     zip.start_file("manifest.csv", options)?;

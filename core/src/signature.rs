@@ -1,5 +1,6 @@
 //! Authenticode checks with Windows' own verifier. Nothing goes online: revocation is not
 //! checked, and only certificates and catalogs already on this computer are used.
+use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::mem::{size_of, zeroed};
 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
@@ -20,7 +21,17 @@ pub struct Signature {
 
 /// The file is only read, never run.
 pub fn check(file: &Path) -> Signature {
-    let (code, signer) = verify(file);
+    judge(file, None)
+}
+
+/// The same for a file that is already open. One that Windows is to delete when it is closed
+/// can only be read through that handle.
+pub fn check_open(file: &Path, open: &File) -> Signature {
+    judge(file, Some(open))
+}
+
+fn judge(file: &Path, open: Option<&File>) -> Signature {
+    let (code, signer) = verify(file, open);
     let status = match code {
         0 => "valid",
         0x800B_0100 | 0x800B_0003 | 0x800B_0001 => "no signature found",
@@ -33,7 +44,7 @@ pub fn check(file: &Path) -> Signature {
     // Most of Windows carries no signature of its own: its hash is listed in a signed catalog.
     if status == "no signature found" {
         if let Some(catalog) = catalog_of(file) {
-            let (code, signer) = verify(&catalog);
+            let (code, signer) = verify(&catalog, None);
             if code == 0 {
                 return Signature { status: "valid (catalog)", signer };
             }
@@ -94,11 +105,14 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn verify(file: &Path) -> (u32, String) {
+fn verify(file: &Path, open: Option<&File>) -> (u32, String) {
     let name = wide(file.as_os_str());
     let mut info: WINTRUST_FILE_INFO = unsafe { zeroed() };
     info.cbStruct = size_of::<WINTRUST_FILE_INFO>() as u32;
     info.pcwszFilePath = name.as_ptr();
+    if let Some(open) = open {
+        info.hFile = open.as_raw_handle().cast();
+    }
     let mut data: WINTRUST_DATA = unsafe { zeroed() };
     data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
     data.dwUIChoice = WTD_UI_NONE;

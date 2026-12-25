@@ -443,14 +443,14 @@ mod tests {
 
     #[test]
     fn heavy_runs_are_limited_and_take_turns() {
-        let mut list = List::default();
-        list.jobs = vec![
+        let jobs = vec![
             entry(1, Kind::Disk, State::Running),
             entry(2, Kind::Disk, State::Waiting),
             entry(3, Kind::Memory, State::Waiting),
             entry(4, Kind::Network, State::Waiting),
             entry(5, Kind::Added, State::Waiting),
         ];
+        let list = List { jobs, ..List::default() };
         assert!(list.may_start(2, 2, false));
         assert!(!list.may_start(3, 2, false), "after the one that asked before");
         assert!(!list.may_start(2, 1, false), "no room");

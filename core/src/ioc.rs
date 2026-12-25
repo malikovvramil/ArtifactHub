@@ -388,6 +388,8 @@ fn sources(case: &Case) -> Result<Vec<String>> {
     let mut list = tool_tables(case)?;
     // Sigma hits repeat the event logs; YARA hits hold the words of the rules' authors.
     list.retain(|t| t != crate::sigma::TABLE && t != crate::yara::TABLE);
+    // What a capture or log run noted about its own input, the input files' hashes among it.
+    list.retain(|t| t != "pcap_info");
     list.push("files".into());
     // File contents and the MFT are the largest and noisiest; they go last, so that if a kind
     // fills up it is with what the logs and the registry named.
@@ -744,6 +746,8 @@ mod tests {
              INSERT INTO content VALUES ('a', 'go to https://www.microsoft.com/y and https://web.example.test/x');
              CREATE TABLE file_hashes(sha1 VARCHAR);
              INSERT INTO file_hashes VALUES ('a9993e364706816aba3e25717850c26c9cd0d89d');
+             CREATE TABLE pcap_info(\"Variable\" VARCHAR, \"Value\" VARCHAR);
+             INSERT INTO pcap_info VALUES ('SHA-256 of conn.log', '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08');
              INSERT INTO events VALUES (1, '2020-05-02 10:00:00', 'run', 'D', NULL, NULL, '', 'd_t', 2),
                (2, '2020-05-01 09:00:00', 'run', 'D', NULL, NULL, '', 'd_t', 0);",
         ).unwrap();

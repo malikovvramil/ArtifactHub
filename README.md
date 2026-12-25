@@ -7,6 +7,8 @@ packet capture; it runs Eric Zimmerman's tools, Volatility 3, tshark and its own
 parsers side by side, and puts the results in one case that you can search,
 filter and correlate.
 
+![Choosing what to read from a disk](docs/screenshots/case.png)
+
 ![Overview of a network capture](docs/screenshots/overview.png)
 
 | Timeline | Indicators |
@@ -40,6 +42,8 @@ filter and correlate.
 - Trace a file, user or value; execution chain with decoded PowerShell
 - Memory compared with the disk, remote addresses compared with the logs
 - Indicators list, known-good hiding, hex / registry / SQLite viewers, decoder
+- HTML report with case number, examiner and the SHA-256 and MD5 of each input; an
+  E01 is also checked against the hash stored in it
 
 **Detection**
 - Sigma rules on event logs, YARA rules on files and memory
@@ -49,8 +53,10 @@ filter and correlate.
 ## Privacy and safety
 
 Online lookups are **off until you ask for them**, and an **Offline** setting blocks
-every lookup the app sends itself (the "Open on …" buttons still open the service's
-page in your browser). Only hashes or single values (an address, a domain, a URL) are sent,
+every lookup the app sends itself, and the "Open on …" buttons that would open the
+service's page in your browser. Memory analysis downloads Windows symbol files from Microsoft
+the first time (their name and ID are sent, nothing from the image), unless **Offline**
+is on. Only hashes or single values (an address, a domain, a URL) are sent,
 never files. API keys are stored encrypted for your Windows account.
 
 Evidence is only read. Programs from the evidence are never run; files you take out
@@ -106,14 +112,35 @@ Set `ARTIFACTHUB_HOME` to keep `tools\`, `cases\`, settings and keys somewhere e
 - Parser definitions: `defs\` (one YAML file per parser), `core\memory.yaml`,
   `core\pcap.yaml`. They are compiled into the program.
 
+## How it works
+
+Evidence is only read. A run copies what the tools need into the case folder, runs
+the tools and built-in parsers over the copies, and loads their tables into one
+DuckDB database per computer. The timeline, search, indicators and report are all
+made from those tables.
+
+| Folder | What is in it |
+|---|---|
+| `core\src` | the library and the `ah` command: image readers (`ad1.rs`, `disk.rs`), runs (`engine.rs`), loading and timeline (`ingest.rs`), search and report (`query.rs`), memory, `pcap\`, Zeek, Sigma, YARA and the built-in parsers |
+| `defs` | one YAML file per parser: the tool, the files it needs, the tables and timeline events it gives |
+| `src-tauri\src` | the window's commands, by subject: cases, runs, queries, viewer, online, exports |
+| `ui\src` | the React interface |
+
+## How it was built
+
+A student project from December 2026. Much of the code was written with an AI
+coding assistant (Claude Code), as the commit history shows; the direction, the
+requirements and the testing on forensic cases are the author's.
+
 ## Development
 
 ```powershell
 cargo test --release -p artifacthub-core
 ```
 
-`core\` is the library and the `ah` command, `src-tauri\` the Tauri window, `ui\` the
-React interface.
+```powershell
+cargo clippy --release --workspace --all-targets
+```
 
 ## A note on results
 

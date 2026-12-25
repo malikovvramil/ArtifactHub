@@ -82,15 +82,44 @@ impl Evidence {
         Ok(Evidence { source, items, index })
     }
 
-    fn find(&self, path: &str) -> Option<&Item> {
+    /// The file at this path, or the only one whose path ends in it: never a guess between
+    /// several, which could show another user's file as the one asked for.
+    fn find(&self, path: &str) -> Result<&Item> {
         let wanted = normalize(path);
         if let Some(at) = self.index.get(&wanted) {
-            return Some(&self.items[*at]);
+            return Ok(&self.items[*at]);
         }
-        // A collected folder may keep the drive as its first part ("C/Users/...").
         let tail = format!("/{wanted}");
-        let at = self.index.iter().filter(|(k, _)| k.ends_with(&tail)).map(|(_, at)| *at);
-        at.min_by_key(|at| (self.items[*at].size == 0, *at)).map(|at| &self.items[at])
+        let mut found: Vec<(&str, usize)> =
+            self.index.iter().filter(|(k, _)| k.ends_with(&tail)).map(|(k, at)| (k.as_str(), *at)).collect();
+        // A collected folder may keep the drive as its first part ("C/Users/..."): that is the
+        // path itself, unlike a copy further down (Windows.old, another folder).
+        let on_a_drive = |key: &str| {
+            let first = key.strip_suffix(&tail).unwrap_or_default().trim_end_matches(':');
+            first.len() == 1 && first.as_bytes()[0].is_ascii_alphabetic()
+        };
+        if found.iter().any(|f| on_a_drive(f.0)) {
+            found.retain(|f| on_a_drive(f.0));
+        }
+        // An empty entry does not compete with a file that has data.
+        if found.iter().any(|f| self.items[f.1].size > 0) {
+            found.retain(|f| self.items[f.1].size > 0);
+        }
+        match found[..] {
+            [] => bail!("this file is not in the evidence"),
+            [(_, at)] => Ok(&self.items[at]),
+            _ => {
+                let mut paths: Vec<&str> = found.iter().map(|f| self.items[f.1].path.as_str()).collect();
+                paths.sort_unstable();
+                let more = paths.len().saturating_sub(10);
+                paths.truncate(10);
+                let mut said = paths.join("\n");
+                if more > 0 {
+                    said.push_str(&format!("\nand {more} more"));
+                }
+                bail!("several files in the evidence end in this path, so give one in full:\n{said}")
+            }
+        }
     }
 }
 
@@ -128,7 +157,7 @@ impl Viewer {
         }
         self.listing(folder)?;
         let evidence = &self.evidence.as_ref().expect("just opened").1;
-        let item = evidence.find(path).ok_or_else(|| anyhow!("this file is not in the evidence"))?;
+        let item = evidence.find(path)?;
         let key = format!("{:x}", Sha256::digest(item.path.as_bytes()));
         let folder = case.folder.join("view").join(&key[..16]);
         if folder.exists() {
@@ -170,7 +199,7 @@ impl Viewer {
         let folder = self.follow(case)?;
         self.listing(folder)?;
         let evidence = &self.evidence.as_ref().expect("just opened").1;
-        let item = evidence.find(path).ok_or_else(|| anyhow!("this file is not in the evidence"))?;
+        let item = evidence.find(path)?;
         let mut hash = D::new();
         evidence.source.copy_to(item, &mut hash)?;
         Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -521,6 +550,31 @@ mod tests {
         assert!(!case.folder.join("view").exists(), "a copy was written into the case");
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_partial_path_opens_only_one_file() {
+        let dir = std::env::temp_dir().join(format!("ah-find-{}", std::process::id()));
+        for (file, data) in [
+            ("C/Users/ann/a.txt", "1"),
+            ("C/Users/bob/a.txt", "2"),
+            ("C/Windows.old/Users/ann/a.txt", "3"),
+            ("C/Users/bob/empty.txt", ""),
+            ("C/Users/ann/empty.txt", "4"),
+        ] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), data).unwrap();
+        }
+        let evidence = Evidence::open(&dir).unwrap();
+        let found = |path: &str| evidence.find(path).map(|item| item.path.clone()).map_err(|e| e.to_string());
+        // The drive folder of a collection is not part of the path; Windows.old is another file.
+        assert_eq!(found(r"C:\Users\Ann\a.txt").unwrap(), "C/Users/ann/a.txt");
+        assert_eq!(found("ann/empty.txt").unwrap(), "C/Users/ann/empty.txt");
+        assert_eq!(found("empty.txt").unwrap(), "C/Users/ann/empty.txt");
+        let several = found("a.txt").unwrap_err();
+        assert!(several.contains("C/Users/ann/a.txt") && several.contains("C/Users/bob/a.txt"), "{several}");
+        assert!(found("carol/a.txt").unwrap_err().contains("not in the evidence"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

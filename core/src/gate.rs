@@ -80,10 +80,37 @@ pub fn try_hold(folder: &Path) -> Option<Held> {
     Some(Held(gate))
 }
 
+/// In the case folder while results are being put into it, so that a load that never ended is
+/// still told of after the app was closed or crashed.
+const MARKER: &str = "load.incomplete";
+
 pub fn set_incomplete(folder: &Path, incomplete: bool) {
     of(folder).incomplete.store(incomplete, Ordering::SeqCst);
+    let marker = folder.join(MARKER);
+    let _ = match incomplete {
+        true => std::fs::write(marker, "A load of results into this case has not finished.\n"),
+        false => std::fs::remove_file(marker),
+    };
 }
 
 pub fn incomplete(folder: &Path) -> bool {
-    of(folder).incomplete.load(Ordering::SeqCst)
+    of(folder).incomplete.load(Ordering::SeqCst) || folder.join(MARKER).is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_load_is_still_known_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ah-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_incomplete(&dir, true);
+        // What a new process would know: only what is on disk.
+        lock(&GATES).remove(&crate::opened::key(&dir));
+        assert!(incomplete(&dir));
+        set_incomplete(&dir, false);
+        assert!(!incomplete(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

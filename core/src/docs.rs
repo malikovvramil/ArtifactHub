@@ -70,6 +70,7 @@ pub fn metadata(path: &Path) -> Result<Vec<(String, String)>> {
     let size = std::fs::metadata(path)?.len();
     let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
     // Each part stands alone: a broken one adds a line and nothing else is lost.
+    #[allow(clippy::type_complexity)] // the callback is spelled out where it is used
     let mut part = |label: &str, work: &dyn Fn(&mut Vec<(String, String)>) -> Result<()>| {
         let mut found = Vec::new();
         let result = guard(|| work(&mut found));

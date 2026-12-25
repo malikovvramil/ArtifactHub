@@ -51,7 +51,7 @@ sends the first half of each NT hash, without user names, to that free website.
 
 API keys, offline mode, theme, how times are shown and where new cases are made.
 **Offline** blocks every lookup the app sends itself, and Volatility's symbol
-downloads. The "Open on …" buttons still open the service's page in your browser.
+downloads. The "Open on …" buttons then open nothing and say why.
 
 ## Memory images
 

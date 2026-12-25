@@ -1,12 +1,12 @@
 //! Scan evidence, extract what the selected tools need, run them, ingest the CSVs.
-use crate::case::{check_location, Case};
+use crate::case::{check_location, BadTable, Case, Scrap, Swap};
 use crate::defs::{load_all, Tool};
-use crate::evidence::{safe_relpath, Item, Source};
-use crate::{bazaar, content, databases, hashes, hidden, ingest, mhr, native, online, process, stop, toolmgr};
+use crate::evidence::{self, safe_relpath, Hashes, Item, Source};
+use crate::{bazaar, content, databases, gate, hashes, hidden, ingest, mhr, native, online, process, stop, toolmgr};
 use anyhow::{anyhow, Result};
 use duckdb::params;
 use regex::{Regex, RegexBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +28,11 @@ pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);
 
 /// Said once everything but the file checks is in the case, while those still run.
 pub const READY: &str = "Results are ready; file checks continue";
+
+/// A run writes its copies and tool output into folders of their own, which take the place of
+/// "extracted" and "output" when its results are loaded.
+pub(crate) const NEW_COPIES: &str = "extracted.new";
+const NEW_OUTPUT: &str = "output.new";
 
 fn patterns(list: &[String]) -> Result<Vec<Regex>> {
     list.iter().map(|p| Ok(RegexBuilder::new(p).case_insensitive(true).build()?)).collect()
@@ -149,9 +154,18 @@ fn reads_evidence(mode: &str) -> bool {
 
 /// Parse the evidence with the chosen tools. Returns what failed or was skipped.
 ///
-/// The case keeps its previous results until every tool has run: a cancelled or failed run
-/// changes nothing in it.
+/// The earlier results stay until the tools have run and the new ones are loaded in one
+/// transaction: a run cancelled or failed before that changes nothing. Two things come after it.
+/// The timeline and what hangs on it are built then, and a stop there leaves the case marked
+/// incomplete. The file checks ("hashes") and the hash of the image may still be going, and
+/// ending those early leaves the new results without theirs.
 pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress) -> Result<Vec<String>> {
+    // A folder has no one hash: every file copied out of it gets its own.
+    let inputs = if evidence.is_file() { vec![("disk", evidence.to_path_buf())] } else { Vec::new() };
+    evidence::with_hashes(inputs, progress, |hashes| run_tools(case, evidence, only, progress, hashes))
+}
+
+fn run_tools(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Progress, hashing: Hashes) -> Result<Vec<String>> {
     let total = Instant::now();
     let tools: Vec<Tool> = load_all()?
         .into_iter()
@@ -161,6 +175,16 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     let names: Vec<String> = tools.iter().filter(|t| !built_in(t)).map(|t| t.exe.clone()).collect();
     progress("Checking tool signatures");
     let status = if names.is_empty() { Default::default() } else { toolmgr::resolve(&names)? };
+
+    // Tools may modify their copies (ESE logs, registry replay), so always start clean; a run
+    // that was killed can have left these.
+    let (new_copies, new_output) = (case.folder.join(NEW_COPIES), case.folder.join(NEW_OUTPUT));
+    for folder in [&new_copies, &new_output] {
+        if folder.exists() {
+            std::fs::remove_dir_all(folder)?;
+        }
+    }
+    let _scrap = Scrap(vec![new_copies.clone(), new_output.clone()]);
 
     let mut copies: Vec<(&Item, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
@@ -181,11 +205,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
             progress(&format!("{}: {why}, skipped", tool.name));
             continue;
         }
-        // Tools may modify their copies (ESE logs, registry replay), so always start clean.
-        let root = case.folder.join("extracted").join(&tool.id);
-        if root.exists() {
-            std::fs::remove_dir_all(&root)?;
-        }
+        let root = new_copies.join(&tool.id);
         // Reads straight from the evidence, so nothing is copied for it.
         if reads_evidence(&tool.mode) {
             launches.push(Launch { tool, info, root, target: PathBuf::new(), number: 1, user: None, file: None });
@@ -221,7 +241,6 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     progress(&format!("Extracting {total_copies} artifacts"));
     // Failures (quarantine by antivirus, corrupt chunk) are recorded, not fatal.
     let mut rows = Vec::new();
-    let mut not_extracted = 0;
     let mut said = Instant::now();
     parallel(
         copies,
@@ -239,10 +258,7 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
                     dest = x.path;
                     (Some(x.sha256), x.md5_ok, None)
                 }
-                Err(e) => {
-                    not_extracted += 1;
-                    (None, None, Some(e.to_string()))
-                }
+                Err(e) => (None, None, Some(e.to_string())),
             };
             rows.push((path, dest.to_string_lossy().into_owned(), sha, md5_ok, error));
             // Now and then: often enough to show it moves, not once a file.
@@ -266,69 +282,172 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     stop::check()?;
     progress(&format!("Tools ran in {:.1} s", step.elapsed().as_secs_f32()));
 
-    // Nothing in the case's database has changed so far. From here the new results replace the old,
-    // with no other run of this case loading at the same time.
-    let loading = crate::gate::load(&case.folder, progress)?;
+    // Nothing of the case has changed so far. From here the new results replace the old, with no
+    // other run of this case loading at the same time.
+    let loading = gate::load(&case.folder, progress)?;
     let step = Instant::now();
     progress("Loading results");
-    ingest::clear_events(case)?;
-    record_evidence(case, evidence, &items)?;
+    // The records name the files where they are going to be.
+    let kept = case.folder.join("extracted");
+    for row in &mut rows {
+        row.1 = moved(Path::new(&row.1), &new_copies, &kept).to_string_lossy().into_owned();
+    }
+    let ids = settle_outputs(case, &mut finished);
+    let folders = ids.iter().flat_map(|id| {
+        [(&new_copies, "extracted"), (&new_output, "output")].map(|(new, place)| (new.join(id), case.folder.join(place).join(id)))
+    });
+    let results = Results { evidence, items: &items, rows: &rows, missing: &missing, finished: &finished, copies: total_copies };
+    let was = gate::incomplete(&case.folder);
+    gate::set_incomplete(&case.folder, true);
+    let loaded = Swap::new(folders).and_then(|swap| {
+        let failed = case.load(|unreadable| replace(case, &results, unreadable, progress))?;
+        swap.keep();
+        Ok(failed)
+    });
+    let mut failed = match loaded {
+        Ok(failed) => failed,
+        Err(error) => {
+            // Rolled back and the folders put back: the case is as it was.
+            gate::set_incomplete(&case.folder, was);
+            return Err(error);
+        }
+    };
     std::fs::write(case.folder.join("tools.lock.json"), serde_json::to_string_pretty(&status)?)?;
+    progress(&format!("Loaded in {:.1} s", step.elapsed().as_secs_f32()));
+    let step = Instant::now();
+    progress("Building timeline");
+    finish(case, &mut failed)?;
+    progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
+    drop(loading);
+    if !late.is_empty() {
+        progress(READY);
+        let mut checked = launch_all(late, &source, &items, progress)?;
+        // Kept even after "Cancel", which the checks themselves answer to.
+        let _loading = gate::wait(&case.folder);
+        let ids = settle_outputs(case, &mut checked);
+        let swap = Swap::new(ids.iter().map(|id| (new_output.join(id), case.folder.join("output").join(id))))?;
+        failed.extend(case.load(|unreadable| {
+            let mut problems = Vec::new();
+            for result in &checked {
+                store(case, result, unreadable, progress, &mut problems)?;
+            }
+            Ok(problems)
+        })?);
+        swap.keep();
+        // What runs and what was run are marked with what the checks said.
+        crate::links::build(case)?;
+        crate::chain::build(case)?;
+    } else if hashing.working() {
+        progress(READY);
+    }
+    let hashed = hashing.wait();
+    if !hashed.is_empty() {
+        let _loading = gate::wait(&case.folder);
+        evidence::record_hashes(case, hashed, &mut failed)?;
+    }
+    progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
+    Ok(failed)
+}
+
+/// `path` with the folder `from` at its start replaced by `to`.
+fn moved(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    path.strip_prefix(from).map_or_else(|_| path.to_path_buf(), |rest| to.join(rest))
+}
+
+/// Name each result's output folder where it is going to be; returns the tools that have one.
+fn settle_outputs<'a>(case: &Case, finished: &mut [Finished<'a>]) -> Vec<&'a str> {
+    let (new, place) = (case.folder.join(NEW_OUTPUT), case.folder.join("output"));
+    finished.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
+    for result in finished.iter_mut() {
+        result.out = moved(&result.out, &new, &place);
+    }
+    let mut ids: Vec<&str> = finished.iter().map(|f| f.tool.id.as_str()).collect();
+    ids.dedup();
+    ids
+}
+
+/// One row of the "extracted" table.
+type Copied = (String, String, Option<String>, Option<bool>, Option<String>);
+
+/// What a run has made, ready to take the place of the earlier results.
+struct Results<'a> {
+    evidence: &'a Path,
+    items: &'a [Item],
+    rows: &'a [Copied],
+    missing: &'a [(&'a Tool, &'a str)],
+    finished: &'a [Finished<'a>],
+    copies: usize,
+}
+
+/// Put them in the case in place of the earlier ones; one transaction holds all of it.
+fn replace(case: &Case, run: &Results, unreadable: &HashMap<PathBuf, String>, progress: Progress) -> Result<Vec<String>> {
+    ingest::set_aside_events(case)?;
+    record_evidence(case, run.evidence, run.items)?;
+    let note = if run.evidence.is_dir() {
+        "a folder has no hash of its own: each file copied from it has its SHA-256"
+    } else {
+        "not hashed yet"
+    };
+    case.note_input("disk", run.evidence, None, note)?;
     // What a memory or capture run made stays: their tables start with "mem_" and "pcap_".
     case.db.execute_batch(
         "DELETE FROM jobs WHERE NOT starts_with(tool, 'mem_') AND tool <> 'pcap';
          DELETE FROM outputs WHERE job_id NOT IN (SELECT id FROM jobs);
-         DELETE FROM extracted;",
+         DELETE FROM extracted;
+         DELETE FROM info WHERE key = 'interrupted';",
     )?;
     for table in ingest::tool_tables(case)?.iter().filter(|t| !t.starts_with("mem_") && !t.starts_with("pcap_") && *t != crate::added::TABLE) {
         case.db.execute_batch(&format!("DROP TABLE {}", ingest::quote(table)))?;
     }
+    let mismatched = run.rows.iter().filter(|row| row.3 == Some(false)).count();
+    let not_extracted = run.rows.iter().filter(|row| row.4.is_some()).count();
     let mut appender = case.db.appender("extracted")?;
-    for (path, local, sha, md5_ok, error) in rows {
+    for (path, local, sha, md5_ok, error) in run.rows {
         appender.append_row(params![path, local, sha, md5_ok, error])?;
     }
     appender.flush()?;
     drop(appender);
     let mut failed = Vec::new();
-    for (tool, why) in missing {
+    for (tool, why) in run.missing {
         record(case, tool, "", "", why, None, &utc_now(case)?, "")?;
         failed.push(format!("{}: {why}, skipped", tool.name));
     }
     if not_extracted > 0 {
-        failed.push(format!("{not_extracted} of {total_copies} artifacts could not be extracted"));
+        failed.push(format!("{not_extracted} of {} artifacts could not be extracted", run.copies));
     }
-    finished.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
-    for result in finished {
-        store(case, result, progress, &mut failed)?;
+    if mismatched > 0 {
+        failed.push(format!("{mismatched} extracted files differ from the MD5 recorded in the image (see the report)"));
     }
-    progress(&format!("Loaded in {:.1} s", step.elapsed().as_secs_f32()));
-    let step = Instant::now();
-    progress("Building timeline");
+    for result in run.finished {
+        store(case, result, unreadable, progress, &mut failed)?;
+    }
+    Ok(failed)
+}
+
+/// The timeline and everything that is made from the loaded tables.
+fn finish(case: &Case, failed: &mut Vec<String>) -> Result<()> {
     ingest::relativise_sources(case)?;
     ingest::attribute_users(case)?;
-    ingest::note_log_changes(case)?;
+    // Made already when a load is finished for the second time.
+    if ingest::columns(case, "registry_log_changes")?.is_empty() {
+        ingest::note_log_changes(case)?;
+    }
     ingest::build_events(case, &all_tools()?)?;
     crate::links::build(case)?;
     if let Err(error) = crate::scripts::build(case) {
         failed.push(format!("PowerShell scripts: {error:#}"));
     }
     crate::chain::build(case)?;
-    progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
-    drop(loading);
-    if !late.is_empty() {
-        progress(READY);
-        let checked = launch_all(late, &source, &items, progress)?;
-        // Kept even after "Cancel", which the checks themselves answer to.
-        let _loading = crate::gate::wait(&case.folder);
-        for result in checked {
-            store(case, result, progress, &mut failed)?;
-        }
-        // What runs and what was run are marked with what the checks said.
-        crate::links::build(case)?;
-        crate::chain::build(case)?;
-    }
-    progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
-    Ok(failed)
+    Ok(())
+}
+
+/// Build the timeline again from what the case holds: the examiner's way on after a load that
+/// never finished. That it happened is kept, for the report.
+pub fn rebuild(case: &Case, progress: Progress) -> Result<()> {
+    let _loading = gate::load(&case.folder, progress)?;
+    case.db.execute("INSERT OR REPLACE INTO info VALUES ('interrupted', CAST(now() AT TIME ZONE 'UTC' AS VARCHAR))", [])?;
+    progress("Building timeline");
+    finish(case, &mut Vec::new())
 }
 
 /// Runs them side by side, saying when each is done.
@@ -392,7 +511,7 @@ fn csv_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// <case>/extracted/<tool> -> <case>
+/// <case>/extracted.new/<tool> -> <case>
 fn case_folder_of(launch: &Launch) -> PathBuf {
     launch.root.ancestors().nth(2).map(Path::to_path_buf).unwrap_or_default()
 }
@@ -404,7 +523,7 @@ pub(crate) fn utc_text(time: SystemTime) -> String {
 fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
     let Launch { tool, info, root, target, number, user, file } = launch;
     let info = info.expect("external tools are resolved before launch");
-    let out = case_folder.join("output").join(&tool.id).join(number.to_string());
+    let out = case_folder.join(NEW_OUTPUT).join(&tool.id).join(number.to_string());
     let tooldir = info.path.parent().unwrap_or(Path::new("."));
     let input_dir = target.parent().unwrap_or(&root).to_path_buf();
     let values = [("{input}", &target), ("{input_dir}", &input_dir), ("{out}", &out), ("{root}", &root)];
@@ -425,7 +544,7 @@ fn run_tool(case_folder: PathBuf, launch: Launch<'_>) -> Finished<'_> {
 
 /// Run a parser of our own the way a tool is run: own folder, log, never fatal.
 fn in_process<'a>(case_folder: PathBuf, launch: Launch<'a>, what: String, work: impl FnOnce(&Launch, &Path) -> Result<String>) -> Finished<'a> {
-    let out = case_folder.join("output").join(&launch.tool.id).join(launch.number.to_string());
+    let out = case_folder.join(NEW_OUTPUT).join(&launch.tool.id).join(launch.number.to_string());
     let started = utc_text(SystemTime::now());
     let clock = Instant::now();
     let outcome = (|| {
@@ -583,8 +702,9 @@ fn execute(exe: &Path, args: &[String], out: &Path) -> Result<i32> {
     process::wait(child, TIMEOUT)
 }
 
-/// One failed tool never stops the run; what went wrong is added to `failed`.
-fn store(case: &Case, done: Finished, progress: Progress, failed: &mut Vec<String>) -> Result<()> {
+/// One failed tool never stops the run; what went wrong is added to `failed`. A table that can
+/// not be read ends the load with `BadTable`, and is in `unreadable` when it is done again.
+fn store(case: &Case, done: &Finished, unreadable: &HashMap<PathBuf, String>, progress: Progress, failed: &mut Vec<String>) -> Result<()> {
     let tool = done.tool;
     let csvs = csv_files(&done.out);
     let (status, code) = match &done.outcome {
@@ -610,15 +730,17 @@ fn store(case: &Case, done: Finished, progress: Progress, failed: &mut Vec<Strin
         }
         // Some tools only say whose data it is in the output file name.
         let user = ingest::user_of_output(&csv).or_else(|| done.user.clone());
-        let loaded = ingest::load_csv(case, &job, tool, &csv, user.as_deref())
-            .and_then(|()| ingest::note_origin(case, tool, &csv, done.file.as_deref(), &done.out));
-        if let Err(error) = loaded {
+        if let Some(why) = unreadable.get(&csv) {
             let name = csv.file_name().unwrap_or_default().to_string_lossy();
-            let said = format!("{}: could not load {name}: {error:#}", tool.name);
+            let said = format!("{}: could not load {name}: {why}", tool.name);
             progress(&said);
             failed.push(said);
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;
+            continue;
         }
+        ingest::load_csv(case, &job, tool, &csv, user.as_deref())
+            .and_then(|()| ingest::note_origin(case, tool, &csv, done.file.as_deref(), &done.out))
+            .map_err(|error| BadTable { why: format!("{error:#}"), file: csv.clone() })?;
     }
     Ok(())
 }
@@ -652,6 +774,54 @@ mod tests {
         let checked: i64 = case.db.query_row("SELECT count(*) FROM file_hashes", [], |r| r.get(0)).unwrap();
         assert_eq!(checked, 1);
         drop((reader, case));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two files into one table, the second with a column of its own, inside one transaction.
+    #[test]
+    fn tables_of_several_files_are_loaded_in_one_go() {
+        let dir = std::env::temp_dir().join(format!("ah-store-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        let tool: Tool = serde_yaml_ng::from_str(
+            "{id: d, name: D, exe: d.exe, mode: native, select: [x], args: [], outputs: [{match: '^made', table: d_t}]}",
+        )
+        .unwrap();
+        let finished: Vec<Finished> = [("A,B\n1,2\n", "Users/ann/x"), ("A,C\n3,4\n", "Users/bob/x")]
+            .into_iter()
+            .enumerate()
+            .map(|(number, (text, file))| {
+                let out = case.folder.join("output").join("d").join(number.to_string());
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::write(out.join("made.csv"), text).unwrap();
+                Finished {
+                    tool: &tool,
+                    sha256: String::new(),
+                    command: String::new(),
+                    out,
+                    started: utc_text(SystemTime::now()),
+                    outcome: Ok(0),
+                    seconds: 0.0,
+                    user: None,
+                    file: Some(file.to_string()),
+                }
+            })
+            .collect();
+        let problems = case
+            .load(|unreadable| {
+                let mut problems = Vec::new();
+                for done in &finished {
+                    store(&case, done, unreadable, &|_| {}, &mut problems)?;
+                }
+                Ok(problems)
+            })
+            .unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        let rows: String = case
+            .db
+            .query_row("SELECT string_agg(concat_ws('|', A, B, C, SourceFile), ';' ORDER BY A) FROM d_t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, "1|2|Users/ann/x;3|4|Users/bob/x");
+        drop(case);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

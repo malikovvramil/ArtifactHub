@@ -372,7 +372,7 @@ fn process_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
         if outside.contains(&p.pid) && !flags.is_empty() {
             flags.push((15, "talks to an address outside the local network".into()));
         }
-        flags.sort_by(|a, b| b.0.cmp(&a.0));
+        flags.sort_by_key(|f| std::cmp::Reverse(f.0));
 
         let on_disk = if !disk_read {
             "no disk analysed".to_string()
@@ -419,7 +419,7 @@ fn process_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
             ],
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows)
 }
 
@@ -547,7 +547,7 @@ fn remote_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
             ],
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows)
 }
 
@@ -715,7 +715,7 @@ fn talker_rows(case: &Case) -> Result<Vec<(i64, Row)>> {
             (t.connections, row)
         })
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows)
 }
 

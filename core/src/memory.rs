@@ -1,13 +1,13 @@
 //! Memory images, read by Volatility 3 run as a separate program. Its tables all start with
 //! "mem_", so a disk run and a memory run of one case leave each other alone.
-use crate::case::{check_location, Case};
+use crate::case::{check_location, BadTable, Case, Scrap, Swap};
 use crate::defs::{Event, Output, Tool};
-use crate::evidence::safe_relpath;
+use crate::evidence::{self, safe_relpath, Hashes};
 use crate::engine::{parallel, record, utc_text, workers, Progress, TIMEOUT};
 use crate::ingest::{self, columns, quote, tool_tables};
 use crate::native::write_csv;
 use crate::resident::{after_prefix, as_text, recycled_from};
-use crate::{process, stop, toolmgr};
+use crate::{gate, process, stop, toolmgr};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
@@ -161,8 +161,17 @@ fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
     Ok(code)
 }
 
+/// Where a plugin's new output goes until it is loaded; the earlier run's stays where it is.
+fn place(out: &Path) -> PathBuf {
+    if out.extension().is_some_and(|e| e == "new") {
+        out.with_extension("")
+    } else {
+        out.to_path_buf()
+    }
+}
+
 fn run_plugin(setup: &Setup, folder: &Path, plugin: Plugin) -> Done {
-    let out = folder.join("output").join(plugin.table());
+    let out = folder.join("output").join(format!("{}.new", plugin.table()));
     let args = if plugin.plugin == RESIDENT { as_json(&setup.args) } else { setup.args.clone() };
     let command = format!("{} {} {} {}", setup.exe.display(), args.join(" "), plugin.plugin, plugin.args.join(" "));
     let started = utc_text(SystemTime::now());
@@ -224,8 +233,9 @@ fn tidy(case: &Case, table: &str) -> Result<()> {
     Ok(())
 }
 
-/// Put one plugin's result in the case; returns what went wrong, if anything did.
-fn store(case: &Case, done: Done, sha256: &str, progress: Progress) -> Result<Option<String>> {
+/// Put one plugin's result in the case; returns what went wrong, if anything did. A table that
+/// can not be read ends the load with `BadTable`, and is in `unreadable` when it is done again.
+fn store(case: &Case, done: &Done, sha256: &str, unreadable: &HashMap<PathBuf, String>, progress: Progress) -> Result<Option<String>> {
     let tool = done.plugin.tool();
     let csv = done.out.join(format!("{}.csv", done.plugin.id));
     let mut problem = None;
@@ -248,15 +258,26 @@ fn store(case: &Case, done: Done, sha256: &str, progress: Progress) -> Result<Op
     let log = done.out.join("tool.log");
     let job = record(case, &tool, sha256, &done.command, status, code, &done.started, &log.to_string_lossy())?;
     if status != "failed" && csv.is_file() {
-        let loaded = ingest::load_csv(case, &job, &tool, &csv, None).and_then(|()| tidy(case, &tool.id));
-        if let Err(error) = loaded {
-            let said = format!("{}: could not load its table: {error:#}", tool.name);
+        if let Some(why) = unreadable.get(&csv) {
+            let said = format!("{}: could not load its table: {why}", tool.name);
             progress(&said);
             problem = Some(said);
             case.db.execute("UPDATE jobs SET status = 'load error' WHERE id = ?", params![job])?;
+        } else {
+            ingest::load_csv(case, &job, &tool, &csv, None).map_err(|error| BadTable { why: format!("{error:#}"), file: csv.clone() })?;
         }
     }
     Ok(problem)
+}
+
+/// Clean up a table just loaded, outside the load's transaction: it changes columns after rows.
+fn settle(case: &Case, plugin: &Plugin, progress: Progress) -> Result<Option<String>> {
+    let table = plugin.table();
+    let Err(error) = tidy(case, &table) else { return Ok(None) };
+    let said = format!("Memory: {}: could not load its table: {error:#}", plugin.id);
+    progress(&said);
+    case.db.execute("UPDATE jobs SET status = 'load error' WHERE tool = ?", params![table])?;
+    Ok(Some(said))
 }
 
 /// The first plugin, "info", has to succeed before anything else is believed.
@@ -269,28 +290,61 @@ fn readable(info: &Done) -> Result<()> {
 }
 
 /// Put what the plugins made into the case; returns those that failed. `results` starts with
-/// "info", and nothing already in the case is touched unless it read the image.
-fn load(case: &Case, options: &Options, results: Vec<Done>, sha256: &str, progress: Progress) -> Result<Vec<String>> {
+/// "info", and nothing already in the case is touched unless it read the image. The earlier
+/// tables and output give way to the new ones together, or stay as they were.
+fn load(case: &Case, options: &Options, mut results: Vec<Done>, sha256: &str, progress: Progress) -> Result<Vec<String>> {
     // A .raw file is as often a disk as memory; say which it is instead of Volatility's words.
     readable(results.first().context("no info plugin")?).map_err(|e| match crate::disk::looks_like(options.image) {
         Some(what) => anyhow!("this is {what}, not a memory image: choose it under Evidence"),
         None => e,
     })?;
-    ingest::clear_events(case)?;
     // What was read from another image must not stay beside the new results.
     // The same file typed with other slashes is still the same image.
     let same = |path: &Path| std::path::absolute(path).map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
     let previous: Option<String> = case.db.query_row("SELECT value FROM info WHERE key = 'memory'", [], |r| r.get(0)).ok();
-    if previous.is_some_and(|p| same(Path::new(&p)) != same(options.image)) {
-        for table in tool_tables(case)?.iter().filter(|t| t.starts_with("mem_")) {
-            drop_table(case, table)?;
-        }
+    let another = previous.is_some_and(|p| same(Path::new(&p)) != same(options.image));
+    let was = gate::incomplete(&case.folder);
+    gate::set_incomplete(&case.folder, true);
+    let folders: Vec<(PathBuf, PathBuf)> =
+        results.iter().map(|d| (d.out.clone(), place(&d.out))).filter(|(fresh, place)| fresh != place).collect();
+    // The records name the files where they are going to be.
+    for done in &mut results {
+        done.out = place(&done.out);
     }
-    case.set("memory", &std::path::absolute(options.image)?.to_string_lossy())?;
-    case.set("memory_pagefile", &options.pagefile.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
-    let mut failed = Vec::new();
-    for done in results {
-        failed.extend(store(case, done, sha256, progress)?);
+    let loaded = Swap::new(folders).and_then(|swap| {
+        let failed = case.load(|unreadable| {
+            ingest::set_aside_events(case)?;
+            if another {
+                for table in tool_tables(case)?.iter().filter(|t| t.starts_with("mem_")) {
+                    drop_table(case, table)?;
+                }
+            }
+            case.set("memory", &std::path::absolute(options.image)?.to_string_lossy())?;
+            case.set("memory_pagefile", &options.pagefile.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
+            case.note_input("memory", options.image, None, "not hashed yet")?;
+            case.db.execute("DELETE FROM inputs WHERE kind = 'pagefile'", [])?;
+            if let Some(pagefile) = options.pagefile {
+                case.note_input("pagefile", pagefile, None, "not hashed yet")?;
+            }
+            let mut failed = Vec::new();
+            for done in &results {
+                failed.extend(store(case, done, sha256, unreadable, progress)?);
+            }
+            Ok(failed)
+        })?;
+        swap.keep();
+        Ok(failed)
+    });
+    let mut failed = match loaded {
+        Ok(failed) => failed,
+        Err(error) => {
+            // Rolled back and the folders put back: the case is as it was.
+            gate::set_incomplete(&case.folder, was);
+            return Err(error);
+        }
+    };
+    for done in &results {
+        failed.extend(settle(case, &done.plugin, progress)?);
     }
     Ok(failed)
 }
@@ -317,9 +371,10 @@ fn injected(case: &Case) -> Result<Vec<String>> {
 /// Scan the memory of those processes with the bundled YARA rules. Nothing is written but the
 /// table of what matched.
 fn rules_on_injected(case: &Case, setup: &Setup, mut plugin: Plugin, progress: Progress) -> Result<Option<String>> {
-    drop_table(case, &plugin.table())?;
     let pids = injected(case)?;
     if pids.is_empty() {
+        // Nothing to look in now, so an earlier run's matches are not about this image.
+        drop_table(case, &plugin.table())?;
         progress("Memory: no injected program found by malfind, so there is nothing for the YARA rules");
         return Ok(None);
     }
@@ -331,15 +386,31 @@ fn rules_on_injected(case: &Case, setup: &Setup, mut plugin: Plugin, progress: P
     // "--pid" takes every word after it, so it comes last.
     plugin.args = vec!["--yara-file".into(), rules.to_string_lossy().into_owned(), "--pid".into()];
     plugin.args.extend(pids);
-    let done = run_plugin(setup, &case.folder, plugin);
+    let mut done = run_plugin(setup, &case.folder, plugin);
     stop::check()?;
-    store(case, done, &setup.sha256, progress)
+    let swap = Swap::new([(done.out.clone(), place(&done.out))])?;
+    done.out = place(&done.out);
+    let problem = case.load(|unreadable| store(case, &done, &setup.sha256, unreadable, progress))?;
+    swap.keep();
+    Ok(match settle(case, &done.plugin, progress)? {
+        Some(said) => Some(said),
+        None => problem,
+    })
 }
 
 /// Run the chosen plugins on a memory image; returns those that failed. Tables of plugins not
 /// chosen are kept. The case is changed only after every plugin has ended, so a cancelled run or
-/// a file that is not a memory image leaves the previous results as they were.
+/// a file that is not a memory image leaves the previous results as they were. The image and the
+/// pagefile are hashed beside it.
 pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) -> Result<Vec<String>> {
+    let inputs = [("memory", Some(options.image)), ("pagefile", options.pagefile)]
+        .into_iter()
+        .filter_map(|(kind, path)| Some((kind, path.filter(|p| p.is_file())?.to_path_buf())))
+        .collect();
+    evidence::with_hashes(inputs, progress, |hashes| run_plugins(case, options, only, progress, hashes))
+}
+
+fn run_plugins(case: &Case, options: &Options, only: &[String], progress: Progress, hashing: Hashes) -> Result<Vec<String>> {
     let total = Instant::now();
     if !options.image.is_file() {
         bail!("choose the memory image file");
@@ -350,6 +421,8 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     }
     let setup = setup(options)?;
     let all = plugins()?;
+    // What a run that was cancelled or killed left goes, and what this one leaves.
+    let _scrap = Scrap(all.iter().map(|p| case.folder.join("output").join(format!("{}.new", p.table()))).collect());
     if let Some(unknown) = only.iter().find(|id| !all.iter().any(|p| &p.id == *id)) {
         bail!("unknown plugin: {unknown}");
     }
@@ -399,7 +472,7 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
         },
     )?;
     stop::check()?;
-    let _loading = crate::gate::load(&case.folder, progress)?;
+    let loading = gate::load(&case.folder, progress)?;
     progress("Loading results");
     let mut failed = load(case, options, results, &setup.sha256, progress)?;
     if let Some(plugin) = yara {
@@ -409,6 +482,15 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     ingest::build_events(case, &crate::engine::all_tools()?)?;
     progress("Comparing memory with the disk");
     crate::links::build(case)?;
+    drop(loading);
+    if hashing.working() {
+        progress(crate::engine::READY);
+    }
+    let hashed = hashing.wait();
+    {
+        let _loading = gate::wait(&case.folder);
+        evidence::record_hashes(case, hashed, &mut failed)?;
+    }
     progress(&format!("Memory analysed in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(failed)
 }

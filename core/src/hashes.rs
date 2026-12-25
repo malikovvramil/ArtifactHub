@@ -8,7 +8,8 @@ use rusqlite::{Connection, OpenFlags};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -103,19 +104,45 @@ fn check_one(source: &Source, number: usize, item: &Item, out: &Path) -> Result<
     };
     let sha1 = format!("{:X}", Sha1::digest(&data));
     let sha256 = format!("{:X}", Sha256::digest(&data));
-    // Windows can only verify a file on disk; the name says it is not to be run. A new name each
-    // time, so one that antivirus holds does not stop the rest.
-    let copy = out.join(format!("check-{number}.tmp"));
-    let (status, signer) = match std::fs::write(&copy, &data) {
-        Ok(()) => {
-            let found = signature::check(&copy);
-            (found.status, found.signer)
-        }
+    // Windows can only verify a file on disk. The copy stays in the case's output folder, and a
+    // new name each time means one that antivirus holds does not stop the rest.
+    let (status, signer) = match verify_copy(&data, &out.join(format!("check-{number}.tmp"))) {
+        Ok(found) => (found.status, found.signer),
         // Antivirus may refuse the copy; the hashes still count.
         Err(_) => ("could not be verified", String::new()),
     };
-    let _ = std::fs::remove_file(&copy);
     Ok((row(status, signer, sha1, sha256), false))
+}
+
+/// Removes the copy when dropped, so also after a failure or a panic.
+struct Remove<'a>(&'a Path);
+
+impl Drop for Remove<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+/// Write `data` to `copy`, a name that does not say it can be run, verify it and remove it.
+fn verify_copy(data: &[u8], copy: &Path) -> std::io::Result<signature::Signature> {
+    // A program's copy is also marked for Windows to delete when it is closed, so none is left
+    // even if the app is killed here; being temporary, it mostly never reaches the disk. The
+    // verifier of installers (.msi) opens the file by name, which such a copy does not allow.
+    if !data.starts_with(b"MZ") {
+        let _remove = Remove(copy);
+        std::fs::write(copy, data)?;
+        return Ok(signature::check(copy));
+    }
+    const TEMPORARY: u32 = 0x100;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(TEMPORARY | DELETE_ON_CLOSE)
+        .open(copy)?;
+    file.write_all(data)?;
+    Ok(signature::check_open(copy, &file))
 }
 
 /// Which of the hashes (upper case) any set in the folder lists, with the name it gives them.
@@ -216,6 +243,32 @@ fn list(file: &Path, wanted: &HashSet<String>, known: &mut HashMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_verified_and_none_is_left() {
+        let dir = std::env::temp_dir().join(format!("ah-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("check-0.tmp");
+        // Signed through a catalog of Windows, which every computer has.
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut data = std::fs::read(windows.join("System32").join("notepad.exe")).unwrap();
+        let found = verify_copy(&data, &copy).unwrap();
+        assert!(found.status.starts_with("valid"), "{}", found.status);
+        assert!(!copy.exists());
+        // Signed inside, when the tools are installed here: the open copy itself is verified.
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let tool = walkdir::WalkDir::new(tools).into_iter().filter_map(|e| e.ok()).find(|e| e.file_name() == "SBECmd.exe");
+        if let Some(tool) = tool {
+            data = std::fs::read(tool.path()).unwrap();
+            assert_eq!(verify_copy(&data, &copy).unwrap().status, "valid");
+            let middle = data.len() / 2;
+            data[middle] ^= 0xFF;
+            assert_eq!(verify_copy(&data, &copy).unwrap().status, signature::CHANGED);
+        }
+        verify_copy(b"not a program", &copy).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn hashes_are_found_in_nsrl_databases_and_lists() {

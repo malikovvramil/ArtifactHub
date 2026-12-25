@@ -293,7 +293,7 @@ fn look(root: &Path, progress: Progress) -> Result<Vec<Item>> {
             note: "not evidence ArtifactHub reads by itself".into(),
         });
     }
-    walk.items.sort_by(|a, b| (a.kind, a.name.to_lowercase()).cmp(&(b.kind, b.name.to_lowercase())));
+    walk.items.sort_by_key(|a| (a.kind, a.name.to_lowercase()));
     Ok(walk.items)
 }
 

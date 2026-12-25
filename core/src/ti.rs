@@ -317,7 +317,7 @@ impl Own {
             "account" => {
                 let (domain, user) = name.split_once('\\').unwrap_or(("", &name));
                 let user = user.to_string();
-                self.add("computer", &domain.to_string());
+                self.add("computer", domain);
                 self.add("user", &user);
             }
             // A computer's own account.
