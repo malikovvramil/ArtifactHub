@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type MbReport, type Seen, type VtReport } from "./api";
+import { KeysButton } from "./Reputation";
+import { useKeys } from "./ti";
 import { startVt, stopVt, useVt } from "./vt";
 
 type Service = "vt" | "mb" | "mhr";
@@ -18,47 +20,9 @@ const chosen = (): Service[] => {
   }
 };
 
-const KEYS = {
-  vt: {
-    has: api.vtHasKey, save: api.vtSetKey, forget: api.vtForgetKey,
-    hint: "A free VirusTotal key allows 4 lookups a minute and 500 a day, and may not be used for business work.",
-  },
-  mb: {
-    has: api.mbHasKey, save: api.mbSetKey, forget: api.mbForgetKey,
-    hint: "The Auth-Key comes free from auth.abuse.ch and is for not-for-profit use.",
-  },
-};
-
-/** Asks for the service's key, or offers to remove it; tells its parent whether there is one. */
-function Key({ of, onChange, locked }: { of: "vt" | "mb"; onChange?: (has: boolean) => void; locked?: boolean }) {
-  const [has, setHas] = useState<boolean>();
-  const [key, setKey] = useState("");
-  const [error, setError] = useState("");
-  const set = (next: boolean) => {
-    setHas(next);
-    setError("");
-    onChange?.(next);
-  };
-  useEffect(() => void KEYS[of].has().then(set, (e) => setError(String(e))), []);
-  const save = () => KEYS[of].save(key).then(() => (setKey(""), set(true)), (e) => setError(String(e)));
-  return (
-    <>
-      {has === false && (
-        <>
-          <p className="note">{KEYS[of].hint} It is kept encrypted for your Windows account.</p>
-          <input type="password" aria-label={`${of} API key`} placeholder="Paste your API key" value={key} autoComplete="off"
-            onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === "Enter" && key && save()} />
-          <button className="primary" disabled={!key} onClick={save}>Save key</button>
-        </>
-      )}
-      {has && (
-        <button disabled={locked} onClick={() => KEYS[of].forget().then(() => set(false), (e) => setError(String(e)))}>
-          Remove my key
-        </button>
-      )}
-      {error && <p className="note" role="alert">{error}</p>}
-    </>
-  );
+/** Says that the service's key is missing; it is entered under "API keys". */
+function NoKey({ service }: { service: string }) {
+  return <p className="note">No {service} key is saved. Enter it under "API keys" above.</p>;
 }
 
 /** One request for the file on screen. */
@@ -83,7 +47,8 @@ function Waiting({ on, error }: { on: boolean; error: string }) {
 }
 
 function VtFile({ file }: { file: string }) {
-  const [hasKey, setHasKey] = useState(false);
+  const keys = useKeys();
+  const hasKey = !!keys?.vt;
   const { answer, error, waiting } = useAnswer<[string, VtReport]>(hasKey ? api.vtFile : undefined, file);
   const report = answer?.[1];
   return (
@@ -105,13 +70,14 @@ function VtFile({ file }: { file: string }) {
           <p className="note">SHA-256 {answer[0]}</p>
         </>
       )}
-      <Key of="vt" onChange={setHasKey} />
+      {keys && !hasKey && <NoKey service="VirusTotal" />}
     </>
   );
 }
 
 function MbFile({ file }: { file: string }) {
-  const [hasKey, setHasKey] = useState(false);
+  const keys = useKeys();
+  const hasKey = !!keys?.abusech;
   const { answer, error, waiting } = useAnswer<[string, MbReport]>(hasKey ? api.mbFile : undefined, file);
   const report = answer?.[1];
   return (
@@ -129,7 +95,7 @@ function MbFile({ file }: { file: string }) {
           {report.tags && <p className="note">Tags: {report.tags}</p>}
         </>
       )}
-      <Key of="mb" onChange={setHasKey} />
+      {keys && !hasKey && <NoKey service="abuse.ch" />}
     </>
   );
 }
@@ -159,7 +125,8 @@ function MhrFile({ file }: { file: string }) {
 /** Every unsigned program on VirusTotal, at the pace of a free key. */
 function VtBatch() {
   const batch = useVt();
-  const [hasKey, setHasKey] = useState(false);
+  const keys = useKeys();
+  const hasKey = !!keys?.vt;
   const [pending, setPending] = useState<[string, string][]>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -199,7 +166,21 @@ function VtBatch() {
       {batch.detected.map((line) => <p className="note" key={line}>{line}</p>)}
       {batch.error && <p className="note" role="alert">{batch.error}</p>}
       {error && <p className="note" role="alert">{error}</p>}
-      <Key of="vt" onChange={setHasKey} locked={batch.running} />
+      {keys && !hasKey && <NoKey service="VirusTotal" />}
+    </>
+  );
+}
+
+/** The file's report page in the browser: no key, only the hash in the address. */
+function VtPage({ file }: { file: string }) {
+  const [error, setError] = useState("");
+  return (
+    <>
+      <button title="Opens in your browser; only the file's hash is in the address. No key needed."
+        onClick={() => (setError(""), api.vtOpenFile(file).catch((e) => setError(String(e))))}>
+        Open on VirusTotal
+      </button>
+      {error && <p className="note" role="alert">{error}</p>}
     </>
   );
 }
@@ -220,10 +201,12 @@ export function Online({ file, onClose }: { file?: string; onClose: () => void }
         <button onClick={onClose}>Close</button>
       </div>
       <p className="note">Only a file's hash is sent, never the file.</p>
+      <KeysButton />
 
       {file ? (
         <>
           <p className="note" title={file}>{file}</p>
+          <VtPage file={file} />
           {SERVICES.map(([id, name]) => (
             <section key={id}>
               <label className="check">
@@ -244,12 +227,9 @@ export function Online({ file, onClose }: { file?: string; onClose: () => void }
             <strong>VirusTotal</strong>
             <VtBatch />
           </section>
-          <section>
-            <strong>MalwareBazaar</strong>
-            <Key of="mb" />
-          </section>
           <p className="note">
-            To check all programs with MalwareBazaar or Team Cymru, tick them in the Case tab and run.
+            To check all programs with MalwareBazaar or Team Cymru, tick them in the Case tab and run. Their results are
+            tables of their own under Data, Artifacts.
           </p>
         </>
       )}

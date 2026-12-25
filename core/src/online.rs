@@ -82,6 +82,7 @@ pub fn check(source: &Source, items: &[&Item], out: &Path) -> Result<Asked> {
 
 /// One request through the curl that ships with Windows; the hashes go in on standard input.
 fn ask(hashes: &[&str]) -> Result<String> {
+    crate::settings::ensure_online()?;
     let curl = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
     let mut command = Command::new(curl.join("System32").join("curl.exe"));
     command.args(["--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "60"]);

@@ -4,6 +4,7 @@ import { DataView } from "./DataView";
 import { label } from "./labels";
 import { SideList } from "./SideList";
 import { useVt } from "./vt";
+import { useTiVersion } from "./ti";
 
 // Slack space, directory indexes and the empty 8.3 short-name twins of long names.
 const TIDY: Rule[] = [
@@ -20,11 +21,12 @@ export function Tables({ fixed, open, initial, onError }: Props) {
   const [find, setFind] = useState("");
   // The VirusTotal table appears and grows with its answers.
   const asked = useVt().done;
+  const checked = useTiVersion();
   const [tidy, setTidy] = useState(() => localStorage.getItem("tidyFiles") !== "false");
 
   useEffect(() => {
     if (!fixed) api.tables().then(setList, (e) => onError(String(e)));
-  }, [asked]);
+  }, [asked, checked]);
 
   const wanted = find.trim().toLowerCase();
   const visible = list

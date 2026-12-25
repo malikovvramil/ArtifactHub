@@ -111,6 +111,12 @@ export function setTimeSettings(next: TimeSettings) {
   listeners.forEach((listener) => listener());
 }
 
+/** EvtxECmd writes the fields it takes out of an event's XML still escaped ("&gt;" for ">"). */
+function unescaped(value: string, column: string): string {
+  if (!/^(ExecutableInfo|PayloadData\d)$/.test(column) || !value.includes("&")) return value;
+  return value.replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+}
+
 export function useTime() {
   const settings = useSyncExternalStore(subscribe, () => current);
   const zone = zoneOf(settings);
@@ -121,7 +127,7 @@ export function useTime() {
     utc,
     /** A cell or field as it should appear. */
     show: (value: string | null | undefined, column = "") =>
-      !value ? "" : isLocalColumn(column) ? value : shownTime(value, settings),
+      !value ? "" : isLocalColumn(column) ? value : shownTime(unescaped(value, column), settings),
     /** The zone to write beside a column or field whose times were shifted; "" when nothing was. */
     tag: (column: string, values: (string | null | undefined)[]) =>
       !utc && !isLocalColumn(column) && values.some((v) => v && isTime(v)) ? zone : "",

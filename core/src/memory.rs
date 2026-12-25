@@ -2,12 +2,17 @@
 //! "mem_", so a disk run and a memory run of one case leave each other alone.
 use crate::case::{check_location, Case};
 use crate::defs::{Event, Output, Tool};
+use crate::evidence::safe_relpath;
 use crate::engine::{parallel, record, utc_text, workers, Progress, TIMEOUT};
 use crate::ingest::{self, columns, quote, tool_tables};
+use crate::native::write_csv;
+use crate::resident::{after_prefix, as_text, recycled_from};
 use crate::{process, stop, toolmgr};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
@@ -15,6 +20,9 @@ use std::time::{Instant, SystemTime};
 const PLUGINS: &str = include_str!("../memory.yaml");
 /// vol.exe of the official 2.28.2 release. It is not signed, so the file itself is pinned.
 const VOL_SHA256: &str = "c8d6e74cbb68326c8f42f2bd6d01643e5963e4c19d715f10a7a5ee6e41b421d4";
+/// The plugin that gives the content of every small file. Its output is not kept as it comes:
+/// only the text in it goes into the case.
+const RESIDENT: &str = "windows.mftscan.ResidentData";
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Plugin {
@@ -95,7 +103,7 @@ fn setup(options: &Options) -> Result<Setup> {
     std::fs::create_dir_all(&symbols)?;
     std::fs::create_dir_all(&cache)?;
     let mut args = vec!["-q".into()];
-    if options.offline {
+    if options.offline || crate::settings::load().offline {
         args.push("--offline".into());
     }
     // Takes any number of values, so another option has to follow it.
@@ -128,6 +136,11 @@ fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
     }
     std::fs::create_dir_all(out)?;
     let csv = out.join(format!("{}.csv", plugin.id));
+    if plugin.plugin == RESIDENT {
+        let (code, records) = read_resident(setup, out, &out.join("tool.log"))?;
+        write_csv(&csv, &["FileName", "OriginalPath", "Size", "Text", "Record"], &resident_rows(&records))?;
+        return Ok(code);
+    }
     let child = toolmgr::hidden(
         Command::new(&setup.exe).args(&setup.args).arg("-o").arg(out).arg(&plugin.plugin).args(&plugin.args),
     )
@@ -150,7 +163,8 @@ fn launch(setup: &Setup, out: &Path, plugin: &Plugin) -> Result<i32> {
 
 fn run_plugin(setup: &Setup, folder: &Path, plugin: Plugin) -> Done {
     let out = folder.join("output").join(plugin.table());
-    let command = format!("{} {} {} {}", setup.exe.display(), setup.args.join(" "), plugin.plugin, plugin.args.join(" "));
+    let args = if plugin.plugin == RESIDENT { as_json(&setup.args) } else { setup.args.clone() };
+    let command = format!("{} {} {} {}", setup.exe.display(), args.join(" "), plugin.plugin, plugin.args.join(" "));
     let started = utc_text(SystemTime::now());
     let clock = Instant::now();
     let outcome = launch(setup, &out, &plugin);
@@ -168,7 +182,8 @@ fn drop_table(case: &Case, table: &str) -> Result<()> {
 fn tidy(case: &Case, table: &str) -> Result<()> {
     let target = quote(table);
     let known = columns(case, table)?;
-    for column in &known {
+    // The text of files is the app's own table: it is not Volatility's CSV and stays as it is.
+    for column in known.iter().filter(|_| table != "mem_resident_files") {
         let c = quote(column);
         case.db.execute_batch(&format!(
             r"UPDATE {target} SET {c} = CASE WHEN {c} IN ('N/A', '-') THEN NULL
@@ -287,6 +302,40 @@ fn complaint(out: &Path) -> String {
     lines[lines.len().saturating_sub(6)..].join(" ")
 }
 
+/// The processes that hold a program nothing loaded: a region malfind lists that begins "MZ".
+fn injected(case: &Case) -> Result<Vec<String>> {
+    if !columns(case, "mem_malfind")?.iter().any(|c| c == "Hexdump") {
+        return Ok(Vec::new());
+    }
+    let mut statement = case.db.prepare(
+        "SELECT DISTINCT PID FROM mem_malfind WHERE starts_with(lower(trim(Hexdump, ' \n\r\t')), '4d 5a') AND try_cast(PID AS BIGINT) IS NOT NULL ORDER BY PID",
+    )?;
+    let pids = statement.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
+    Ok(pids)
+}
+
+/// Scan the memory of those processes with the bundled YARA rules. Nothing is written but the
+/// table of what matched.
+fn rules_on_injected(case: &Case, setup: &Setup, mut plugin: Plugin, progress: Progress) -> Result<Option<String>> {
+    drop_table(case, &plugin.table())?;
+    let pids = injected(case)?;
+    if pids.is_empty() {
+        progress("Memory: no injected program found by malfind, so there is nothing for the YARA rules");
+        return Ok(None);
+    }
+    let rules = crate::yara::default_rules().join("packages").join("core").join("yara-rules-core.yar");
+    if !rules.is_file() {
+        return Ok(Some(format!("YARA rules on injected code: {} is missing", rules.display())));
+    }
+    progress(&format!("Memory: YARA rules over {} process(es) with injected code", pids.len()));
+    // "--pid" takes every word after it, so it comes last.
+    plugin.args = vec!["--yara-file".into(), rules.to_string_lossy().into_owned(), "--pid".into()];
+    plugin.args.extend(pids);
+    let done = run_plugin(setup, &case.folder, plugin);
+    stop::check()?;
+    store(case, done, &setup.sha256, progress)
+}
+
 /// Run the chosen plugins on a memory image; returns those that failed. Tables of plugins not
 /// chosen are kept. The case is changed only after every plugin has ended, so a cancelled run or
 /// a file that is not a memory image leaves the previous results as they were.
@@ -308,13 +357,29 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
     let first = all.iter().find(|p| p.id == "info").context("no info plugin")?.clone();
     progress(&format!(
         "Reading the memory image{}",
-        if options.offline { "" } else { " (Windows symbols are downloaded from Microsoft the first time)" }
+        if options.offline || crate::settings::load().offline { "" } else { " (Windows symbols are downloaded from Microsoft the first time)" }
     ));
-    let done = run_plugin(&setup, &case.folder, first);
+    let done = {
+        // Two images read at once would fetch the same symbol files into one place.
+        static SYMBOLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = loop {
+            match SYMBOLS.try_lock() {
+                Ok(alone) => break alone,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    stop::check()?;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        run_plugin(&setup, &case.folder, first)
+    };
     stop::check()?;
     readable(&done)?;
 
-    let rest: Vec<Plugin> = all.into_iter().filter(|p| p.id != "info" && only.contains(&p.id)).collect();
+    let mut rest: Vec<Plugin> = all.into_iter().filter(|p| p.id != "info" && only.contains(&p.id)).collect();
+    // The rules go over what malfind found, so they wait for it.
+    let yara = rest.iter().position(|p| p.id == "yara").map(|i| rest.remove(i));
     let count = rest.len();
     let mut results = vec![done];
     let folder = case.folder.clone();
@@ -334,8 +399,12 @@ pub fn run(case: &Case, options: &Options, only: &[String], progress: Progress) 
         },
     )?;
     stop::check()?;
+    let _loading = crate::gate::load(&case.folder, progress)?;
     progress("Loading results");
-    let failed = load(case, options, results, &setup.sha256, progress)?;
+    let mut failed = load(case, options, results, &setup.sha256, progress)?;
+    if let Some(plugin) = yara {
+        failed.extend(rules_on_injected(case, &setup, plugin, progress)?);
+    }
     progress("Building timeline");
     ingest::build_events(case, &crate::engine::all_tools()?)?;
     progress("Comparing memory with the disk");
@@ -374,6 +443,135 @@ fn dump_args(kind: &str, value: &str) -> Result<Vec<Vec<String>>> {
         "injected" => vec![plugin(&["windows.malware.malfind", "--pid", value, "--dump"])],
         _ => bail!("unknown kind of dump: {kind}"),
     })
+}
+
+/// One small file's content, as Volatility reads it out of an MFT record.
+#[derive(Deserialize)]
+struct Resident {
+    #[serde(rename = "Filename")]
+    name: Option<String>,
+    #[serde(rename = "Hexdump")]
+    hex: Option<String>,
+    #[serde(rename = "Record Number")]
+    number: Option<u64>,
+}
+
+impl Resident {
+    fn data(&self) -> Option<Vec<u8>> {
+        let bytes: std::result::Result<Vec<u8>, _> = self.hex.as_ref()?.split_whitespace().map(|h| u8::from_str_radix(h, 16)).collect();
+        bytes.ok().filter(|b| !b.is_empty())
+    }
+}
+
+fn as_json(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    if let Some(at) = args.iter().position(|a| a == "-r") {
+        args[at + 1] = "json".into();
+    }
+    args
+}
+
+/// Runs the resident data plugin; returns its exit code and, when that is 0, its records. The
+/// output holds the text of every small file, attackers' scripts too, so it is read from the
+/// pipe and never written out.
+fn read_resident(setup: &Setup, folder: &Path, log: &Path) -> Result<(i32, Vec<Resident>)> {
+    let mut child = toolmgr::hidden(Command::new(&setup.exe).args(as_json(&setup.args)).arg(RESIDENT))
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(log)?)
+        .spawn()
+        .context("Volatility could not be started")?;
+    let mut output = child.stdout.take().context("Volatility gave no output")?;
+    let reading = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        output.read_to_end(&mut data).map(|_| data)
+    });
+    let code = process::wait(child, TIMEOUT)?;
+    let data = reading.join().map_err(|_| anyhow!("Volatility's output could not be read"))??;
+    let records = if code == 0 { serde_json::from_slice(&data)? } else { Vec::new() };
+    Ok((code, records))
+}
+
+/// The files among the records whose content is text, with where a recycled one was before.
+fn resident_rows(records: &[Resident]) -> Vec<Vec<String>> {
+    let recycled: HashMap<String, String> = records
+        .iter()
+        .filter_map(|r| Some((after_prefix(r.name.as_deref()?, "$i")?, recycled_from(&r.data()?)?)))
+        .collect();
+    let mut seen = HashSet::new();
+    records
+        .iter()
+        .filter_map(|record| {
+            // A record without a name is printed as the name of Volatility's "no value" object.
+            let name = record.name.as_deref().filter(|n| !n.starts_with('<')).unwrap_or_default();
+            let data = record.data()?;
+            let text = as_text(&data)?;
+            let original = after_prefix(name, "$r").and_then(|rest| recycled.get(&rest)).cloned().unwrap_or_default();
+            let number = record.number.map(|n| n.to_string()).unwrap_or_default();
+            Some(vec![name.to_string(), original, data.len().to_string(), text, number])
+        })
+        // Memory often holds the same record more than once.
+        .filter(|row| seen.insert(row.clone()))
+        .collect()
+}
+
+/// The contents that belong to `wanted`, a path without its drive: records with that name, and,
+/// for a recycled file, the "$R" records whose "$I" record names that path.
+fn resident_matches(records: &[Resident], wanted: &str) -> Vec<(u64, Vec<u8>)> {
+    let wanted = wanted.to_lowercase();
+    let mut names = vec![wanted.rsplit('\\').next().unwrap_or_default().to_string()];
+    for record in records {
+        let name = record.name.as_deref().unwrap_or_default().to_lowercase();
+        let Some(rest) = name.strip_prefix("$i") else { continue };
+        let was = record.data().and_then(|data| recycled_from(&data)).unwrap_or_default().to_lowercase();
+        if was.get(2..) == Some(wanted.as_str()) {
+            names.push(format!("$r{rest}"));
+        }
+    }
+    let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+    for record in records {
+        let name = record.name.as_deref().unwrap_or_default().to_lowercase();
+        if !names.contains(&name) {
+            continue;
+        }
+        // Memory often holds the same record more than once.
+        if let Some(item) = record.data().map(|data| (record.number.unwrap_or_default(), data)) {
+            if !found.contains(&item) {
+                found.push(item);
+            }
+        }
+    }
+    found.truncate(20);
+    found
+}
+
+/// A small file keeps its content in its own MFT record rather than in the file cache, so
+/// dumpfiles gives nothing for it. This takes it from the records still in memory.
+fn from_mft(case: &Case, setup: &Setup, tool: &Tool, offset: &str, inside: &str, notes: &Path) -> Result<Vec<String>> {
+    let wanted: Option<String> =
+        case.db.query_row("SELECT Name FROM mem_filescan WHERE lower(\"Offset\") = ?", [offset], |r| r.get(0)).ok();
+    let Some(wanted) = wanted else { return Ok(Vec::new()) };
+    let started = utc_text(SystemTime::now());
+    let log = notes.join("mft.log");
+    let (code, records) = read_resident(setup, notes, &log)?;
+    let name = safe_relpath(wanted.rsplit('\\').next().unwrap_or("file")).to_string_lossy().into_owned();
+    let mut made = Vec::new();
+    for (number, content) in resident_matches(&records, &wanted) {
+        let mut file = format!("mft{number}_{name}");
+        let mut again = 1;
+        while made.contains(&format!("case:{inside}/{file}")) {
+            again += 1;
+            file = format!("mft{number}-{again}_{name}");
+        }
+        std::fs::write(case.folder.join(inside).join(&file), content)?;
+        made.push(format!("case:{inside}/{file}"));
+    }
+    made.sort();
+    let command = format!("{} {} {RESIDENT}", setup.exe.display(), as_json(&setup.args).join(" "));
+    let outcome = if code != 0 { "failed" } else if made.is_empty() { "no output" } else { "ok" };
+    record(case, tool, &setup.sha256, &command, outcome, Some(code), &started, &log.to_string_lossy())?;
+    Ok(made)
 }
 
 /// Dump something out of the case's memory image. The files are data to look at, never to run.
@@ -435,6 +633,12 @@ pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<S
                 return Ok(made);
             }
         }
+        if kind == "file" {
+            let made = from_mft(case, &setup, &tool, &value, &inside, &notes)?;
+            if !made.is_empty() {
+                return Ok(made);
+            }
+        }
         bail!("nothing came out: that part is not in this memory image, or antivirus removed it")
     })();
     if made.is_ok() {
@@ -452,6 +656,21 @@ pub fn dump(case: &Case, kind: &str, value: &str, offline: bool) -> Result<Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_with_an_injected_program_are_picked_for_the_rules() {
+        let dir = std::env::temp_dir().join(format!("ah-memory-injected-{}", std::process::id()));
+        let case = Case::open(&dir).unwrap();
+        assert!(injected(&case).unwrap().is_empty());
+        case.db
+            .execute_batch(
+                "CREATE TABLE mem_malfind(PID VARCHAR, Hexdump VARCHAR);
+                 INSERT INTO mem_malfind VALUES ('7', '\n4d 5a 90 00'), ('7', '4d 5a'), ('9', '\n0b 89 0c'), ('12', '4D 5A')",
+            )
+            .unwrap();
+        assert_eq!(injected(&case).unwrap(), ["12", "7"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_file_that_is_not_a_memory_image_changes_nothing() {
@@ -472,6 +691,31 @@ mod tests {
         assert!(tool_tables(&case).unwrap().is_empty());
         drop(case);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_recycled_file_is_found_by_the_name_it_had() {
+        let mut info = 1u64.to_le_bytes().to_vec();
+        info.extend([0u8; 16]);
+        info.extend("C:\\Notes\\made_up.txt\0".encode_utf16().flat_map(u16::to_le_bytes));
+        let record = |name: &str, number, data: &[u8]| Resident {
+            name: Some(name.into()),
+            hex: Some(data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")),
+            number: Some(number),
+        };
+        let records = [
+            record("$IABC.txt", 1, &info),
+            record("$RABC.txt", 2, b"made up"),
+            record("$RABC.txt", 2, b"made up"),
+            record("other.txt", 3, b"no"),
+            record("made_up.txt", 4, b"again"),
+        ];
+        assert_eq!(resident_matches(&records, r"\notes\MADE_UP.txt"), [(2, b"made up".to_vec()), (4, b"again".to_vec())]);
+        assert!(resident_matches(&records, r"\elsewhere\nothing.txt").is_empty());
+        // The table of all of them: text only, each once.
+        let rows = resident_rows(&records);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], ["$RABC.txt", r"C:\Notes\made_up.txt", "7", "made up", "2"]);
     }
 
     #[test]

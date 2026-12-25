@@ -1,5 +1,5 @@
 // The counts in progress lines (see core): "name finished in 2 s (3/8)", "Extracting: 40 of 900".
-const COUNT = /\((\d+)\/(\d+)\)|^(?:Extracting|MalwareBazaar): (\d+) of (\d+)$/;
+const COUNT = /\((\d+)\/(\d+)\)|^(?:Extracting|MalwareBazaar|Signatures): (\d+) of (\d+)$/;
 
 type Props = { label: string; line?: string; onCancel?: () => void; cancelling?: boolean };
 

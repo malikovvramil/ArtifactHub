@@ -26,6 +26,9 @@ pub fn all_tools() -> Result<Vec<Tool>> {
 /// Built-in passes report from their own threads, so it has to be shareable.
 pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);
 
+/// Said once everything but the file checks is in the case, while those still run.
+pub const READY: &str = "Results are ready; file checks continue";
+
 fn patterns(list: &[String]) -> Result<Vec<Regex>> {
     list.iter().map(|p| Ok(RegexBuilder::new(p).case_insensitive(true).build()?)).collect()
 }
@@ -253,38 +256,19 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     stop::check()?;
     progress(&format!("Extracted in {:.1} s", step.elapsed().as_secs_f32()));
 
+    // Judging every program takes minutes on a whole Windows and nothing else needs it to be
+    // done first: those checks run once the rest can be looked at.
+    let (late, mut launches): (Vec<_>, Vec<_>) = launches.into_iter().partition(|l| l.tool.mode.starts_with("hashes"));
     // The slow ones start first so they do not end up running alone at the end.
-    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "evtxecmd" | "srumecmd" | "recmd" | "recmd_unlogged"));
+    launches.sort_by_key(|l| !matches!(l.tool.id.as_str(), "mftecmd" | "mftecmd_usn" | "evtxecmd" | "srumecmd" | "recmd" | "recmd_unlogged"));
     let step = Instant::now();
-    let mut finished = Vec::new();
-    let count = launches.len();
-    parallel(
-        launches,
-        workers(4),
-        |launch| match launch.tool.mode.as_str() {
-            "content" => index_content(case_folder_of(&launch), launch, &source, &items),
-            "databases" => index_databases(case_folder_of(&launch), launch, &source, &items),
-            "hidden" => find_hidden(case_folder_of(&launch), launch, &source, &items),
-            "hashes" => check_hashes(case_folder_of(&launch), launch, &source, &items),
-            "hashes_online" => ask_online(case_folder_of(&launch), launch, &source, &items),
-            "hashes_mhr" => ask_mhr(case_folder_of(&launch), launch, &source, &items),
-            "hashes_bazaar" => ask_bazaar(case_folder_of(&launch), launch, &source, &items, progress),
-            "native" => run_parser(case_folder_of(&launch), launch),
-            _ => run_tool(case_folder_of(&launch), launch),
-        },
-        |result: Finished| {
-            progress(&format!(
-                "{} finished in {:.1} s ({}/{count})",
-                result.tool.name, result.seconds, finished.len() + 1
-            ));
-            finished.push(result);
-            Ok(())
-        },
-    )?;
+    let mut finished = launch_all(launches, &source, &items, progress)?;
     stop::check()?;
     progress(&format!("Tools ran in {:.1} s", step.elapsed().as_secs_f32()));
 
-    // Nothing in the case's database has changed so far. From here the new results replace the old.
+    // Nothing in the case's database has changed so far. From here the new results replace the old,
+    // with no other run of this case loading at the same time.
+    let loading = crate::gate::load(&case.folder, progress)?;
     let step = Instant::now();
     progress("Loading results");
     ingest::clear_events(case)?;
@@ -330,8 +314,51 @@ pub fn run(case: &Case, evidence: &Path, only: Option<&[String]>, progress: Prog
     }
     crate::chain::build(case)?;
     progress(&format!("Timeline built in {:.1} s", step.elapsed().as_secs_f32()));
+    drop(loading);
+    if !late.is_empty() {
+        progress(READY);
+        let checked = launch_all(late, &source, &items, progress)?;
+        // Kept even after "Cancel", which the checks themselves answer to.
+        let _loading = crate::gate::wait(&case.folder);
+        for result in checked {
+            store(case, result, progress, &mut failed)?;
+        }
+        // What runs and what was run are marked with what the checks said.
+        crate::links::build(case)?;
+        crate::chain::build(case)?;
+    }
     progress(&format!("Done in {:.1} s", total.elapsed().as_secs_f32()));
     Ok(failed)
+}
+
+/// Runs them side by side, saying when each is done.
+fn launch_all<'a>(launches: Vec<Launch<'a>>, source: &Source, items: &[Item], progress: Progress) -> Result<Vec<Finished<'a>>> {
+    let mut finished = Vec::new();
+    let count = launches.len();
+    parallel(
+        launches,
+        workers(4),
+        |launch| match launch.tool.mode.as_str() {
+            "content" => index_content(case_folder_of(&launch), launch, source, items),
+            "databases" => index_databases(case_folder_of(&launch), launch, source, items),
+            "hidden" => find_hidden(case_folder_of(&launch), launch, source, items),
+            "hashes" => check_hashes(case_folder_of(&launch), launch, source, items, progress),
+            "hashes_online" => ask_online(case_folder_of(&launch), launch, source, items),
+            "hashes_mhr" => ask_mhr(case_folder_of(&launch), launch, source, items),
+            "hashes_bazaar" => ask_bazaar(case_folder_of(&launch), launch, source, items, progress),
+            "native" => run_parser(case_folder_of(&launch), launch),
+            _ => run_tool(case_folder_of(&launch), launch),
+        },
+        |result: Finished| {
+            progress(&format!(
+                "{} finished in {:.1} s ({}/{count})",
+                result.tool.name, result.seconds, finished.len() + 1
+            ));
+            finished.push(result);
+            Ok(())
+        },
+    )?;
+    Ok(finished)
 }
 
 fn listed(pattern: &str, csv: &Path) -> bool {
@@ -482,14 +509,14 @@ fn find_hidden<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, it
     })
 }
 
-fn check_hashes<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item]) -> Finished<'a> {
+fn check_hashes<'a>(case_folder: PathBuf, launch: Launch<'a>, source: &Source, items: &[Item], progress: Progress) -> Finished<'a> {
     in_process(case_folder, launch, "built-in signature and hash check".to_string(), |launch, out| {
         let select = patterns(&launch.tool.select)?;
         let chosen: Vec<&Item> = items.iter().filter(|i| matches(&select, &i.path)).collect();
         // Made even when empty, so it is clear where a hash set goes.
         let sets = toolmgr::home().join("hashsets");
         let _ = std::fs::create_dir_all(&sets);
-        let done = hashes::check(source, &chosen, &sets, out)?;
+        let done = hashes::check(source, &chosen, &sets, out, progress)?;
         let mut said = format!(
             "{} programs checked, {} listed in {} hash set(s), {} too large to read",
             done.read, done.listed, done.sets, done.too_large
@@ -601,6 +628,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn file_checks_come_after_the_rest_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("ah-late-{}", std::process::id()));
+        let user = dir.join("evidence").join("Users").join("ann");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("note.txt"), "some words").unwrap();
+        std::fs::write(user.join("made-up.exe"), "not a program").unwrap();
+        let case = Case::open(&dir.join("case")).unwrap();
+        let reader = Mutex::new(case.another().unwrap());
+        let seen = Mutex::new(None);
+        let only = vec!["content".to_string(), "hashes".to_string()];
+        let watch = |said: &str| {
+            if said == READY {
+                let reader = reader.lock().unwrap();
+                let count = |table: &str| reader.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).ok();
+                *seen.lock().unwrap() = Some((count("content"), count("file_hashes")));
+            }
+        };
+        assert_eq!(run(&case, &dir.join("evidence"), Some(&only), &watch).unwrap(), Vec::<String>::new());
+        assert_eq!(*seen.lock().unwrap(), Some((Some(1), None)));
+        let checked: i64 = case.db.query_row("SELECT count(*) FROM file_hashes", [], |r| r.get(0)).unwrap();
+        assert_eq!(checked, 1);
+        drop((reader, case));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_a_completed_run_changes_the_case() {

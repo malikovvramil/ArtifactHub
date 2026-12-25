@@ -3,7 +3,6 @@ import { api, type FileInfo } from "./api";
 import { DataTable, type Column } from "./DataTable";
 import { Hidden } from "./Hidden";
 import { tip } from "./DataView";
-import { TimeControl } from "./TimeControl";
 import { SideList } from "./SideList";
 import { ArchiveView } from "./views/Archive";
 import { useBack, useLoad, Waiting } from "./views/common";
@@ -353,8 +352,6 @@ export function FileView({ path, onClose, from }: Props) {
             {shown.views.map((v) => (
               <button key={v} className={v === view ? "selected" : undefined} aria-pressed={v === view} onClick={() => choose(v)}>{v}</button>
             ))}
-            {/* The header's control is out of reach while this dialog is open. */}
-            <span className="viewer-time"><TimeControl /></span>
           </div>
           <div className="stack">
             {shown.views.filter((v) => v === view || seen.includes(v)).map((v) => (

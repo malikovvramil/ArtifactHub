@@ -2,13 +2,15 @@
 name = "artifacthub-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
 compressed-rtf = "1"
 encoding_rs = "0.8"
 outlook-pst = "1.2"
-duckdb = { version = "1", features = ["bundled"] }
+# ICU is built in: DuckDB would otherwise download it on first use.
+duckdb = { version = "1", features = ["bundled", "bundled-icu"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 include_dir = "0.7"
 imagesize = "0.15"
@@ -31,7 +33,7 @@ ewf = "0.4.10"
 ntfs = "0.4.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 sevenz-rust2 = { version = "0.29", default-features = false, features = ["compress"] }

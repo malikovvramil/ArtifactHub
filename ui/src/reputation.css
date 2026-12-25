@@ -1,0 +1,23 @@
+/* Reputation checks (Reputation.tsx). */
+.ask { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; padding: 14px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+.ask[open] { display: flex; flex-direction: column; gap: 10px; }
+.ask::backdrop { background: rgb(0 0 0 / 0.45); }
+.ask-head { justify-content: space-between; align-items: center; }
+.ask h2 { margin: 0; font-size: 15px; }
+.ask .note { margin: 0; padding: 0; }
+.ask section { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
+.ask section .row { align-items: center; }
+.ask label.check { gap: 8px; }
+.ask > * { flex-shrink: 0; }
+.ask .skipped { margin: 4px 0 0; padding-left: 18px; max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+.chip { display: inline-block; margin-right: 4px; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; white-space: nowrap; }
+.chip.bad { border-color: light-dark(#a4161a, #ff8a8a); color: light-dark(#a4161a, #ff8a8a); font-weight: 600; }
+.chip.warn { border-color: light-dark(#8a5a00, #f0b429); color: light-dark(#8a5a00, #f0b429); }
+.chip.dim { color: var(--dim); }
+td button.verdicts { padding: 0; border: 0; background: none; }
+.reputation { gap: 6px; flex-shrink: 0; }
+.reputation p { margin: 0; }
+.reputation .value-shown { word-break: break-all; user-select: text; }
+.reputation .row.actions { justify-content: flex-start; }
+.batch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.batch button { margin: 0; }

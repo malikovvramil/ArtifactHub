@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Filter, type Followed, type Kind } from "./api";
+import { active, api, type Computer, type Filter, type Followed, type Kind } from "./api";
+import { Jobs, useJobs } from "./Jobs";
 import { CaseScreen, sameFolder } from "./Case";
 import { ScriptView } from "./ScriptView";
 import { ViewText, type Viewed } from "./context";
-import { Around, DecodeValue, FollowStream, OpenFile, SearchEverywhere, Trace } from "./context";
+import { Around, Computers, DecodeValue, FollowStream, OpenFile, SearchEverywhere, Trace, type Then } from "./context";
 import { Decoder } from "./Decoder";
 import { Entity, type Target } from "./Entity";
 import { Execution } from "./Execution";
@@ -11,29 +12,34 @@ import { FileView } from "./FileView";
 import { Indicators } from "./Indicators";
 import { Programs } from "./Programs";
 import { Samples } from "./Samples";
+import { Sigma } from "./Sigma";
+import { Yara } from "./Yara";
 import { StreamView } from "./StreamView";
 import { forgetViews } from "./DataView";
 import { resetVt } from "./vt";
+import { resetTi } from "./ti";
 import { Overview } from "./Overview";
-import { Search } from "./Search";
+import { forgetSearch, Search } from "./Search";
 import { Tables } from "./Tables";
-import { TimeControl } from "./TimeControl";
 import { Timeline } from "./Timeline";
+import { Settings } from "./Settings";
+import { forgetPasswordCheck } from "./Passwords";
 import "./nav.css";
 
 // The header shows the groups; the row under it, the tabs of the open one.
 const GROUPS = {
   Case: ["Case"],
   Investigate: ["Overview", "Execution", "Programs"],
-  Find: ["Search", "Trace", "Indicators"],
+  Find: ["Search", "Trace", "Indicators", "Sigma", "YARA"],
   Data: ["Timeline", "Artifacts", "Files"],
   Tools: ["Samples", "Tool runs", "Decode", "EZ tools"],
+  Settings: ["Settings"],
 } as const;
 type Group = keyof typeof GROUPS;
-type Tab = (typeof GROUPS)[Group][number];
+export type Tab = (typeof GROUPS)[Group][number];
 const groups = Object.entries(GROUPS) as [Group, readonly Tab[]][];
 // These work before a case is open.
-const ALWAYS: readonly Tab[] = ["Case", "Decode", "EZ tools"];
+const ALWAYS: readonly Tab[] = ["Case", "Decode", "EZ tools", "Settings"];
 const ABOUT: Record<string, string> = {
   "TimelineExplorer.exe": "Sort, filter and group CSV and Excel files, such as tool output.",
   "RegistryExplorer.exe": "Browse registry hives, deleted keys included.",
@@ -62,12 +68,25 @@ export function App() {
   // Counts openings and runs; a new number drops everything loaded before. 0: nothing to show.
   const [opened, setOpened] = useState(0);
   const openings = useRef(0);
+  const jobs = useJobs();
+  // Runs started by one of the single buttons, whose results are shown when they come.
+  const byHand = useRef(new Set<number>());
+  // How much of each run has been read into the screens.
+  const seen = useRef(new Map<number, number>());
+  // Runs brought something while results were being read: it waits for a click.
+  const [newResults, setNewResults] = useState(false);
+  useEffect(() => setNewResults(false), [opened]);
   const [visited, setVisited] = useState(new Set<Tab>(["Case"]));
   const [error, setError] = useState("");
   const [gui, setGui] = useState<string[]>();
   const [jumps, setJumps] = useState<Partial<Record<Tab, Jump>>>({});
   const [request, setRequest] = useState<{ id: number; text: string }>();
   const [target, setTarget] = useState<Target>();
+  const [computers, setComputers] = useState<Computer[]>([]);
+  // A computer to open, asked for from the header or from a row or hit of another computer.
+  const [wanted, setWanted] = useState<{ id: number; folder: string; tab: Tab }>();
+  // What to show of it once it is open.
+  const after = useRef<Then & { folder: string }>(undefined);
   const [viewing, setViewing] = useState<string>();
   const closeViewer = useCallback(() => setViewing(undefined), []);
   const [following, setFollowing] = useState<Followed>();
@@ -134,11 +153,26 @@ export function App() {
     setFollowing(undefined);
     open("events", { from: stamp(at - seconds * 1000), to: stamp(at + seconds * 1000) });
   };
+  const tabNow = useRef<Tab>(tab);
+  tabNow.current = tab;
+  const openComputer = useCallback((folder: string, then?: Then) => {
+    after.current = then && { ...then, folder };
+    setViewing(undefined);
+    setViewed(undefined);
+    setFollowing(undefined);
+    setWanted({ id: Date.now(), folder, tab: tabNow.current });
+  }, []);
   // Another case is now open behind the screens: what was loaded from the last one goes.
   const switched = (path: string) => {
     if (openFolder && sameFolder(path, openFolder)) return;
     forgetViews();
     resetVt();
+    resetTi();
+    forgetPasswordCheck();
+    if (!computers.some((c) => sameFolder(c.folder, path))) forgetSearch();
+    // Another computer of the same case keeps the list, until it is read again.
+    setComputers((list) => (list.some((c) => sameFolder(c.folder, path))
+      ? list.map((c) => ({ ...c, current: sameFolder(c.folder, path) })) : []));
     setOpenFolder(path);
     setOpened(0);
     setJumps({});
@@ -148,12 +182,18 @@ export function App() {
     setVisited(new Set<Tab>(["Case"]));
     setTab((t) => (ALWAYS.includes(t) ? t : "Case"));
   };
+  // Reads the case again where one stands: filters and the tab stay.
+  const reload = () => setOpened(++openings.current);
   const loaded = (path: string, next: Tab = "Overview") => {
+    const asked = after.current;
+    after.current = undefined;
+    const then = asked && sameFolder(asked.folder, path) ? asked : undefined;
+    if (then) next = then.source === "events" ? "Timeline" : then.source === "files" ? "Files" : "Artifacts";
     forgetViews();
     localStorage.setItem("caseFolder", path);
     setOpenFolder(path);
     setOpened(++openings.current);
-    setJumps({});
+    setJumps(then ? { [next]: { id: Date.now(), source: then.source, initial: { ...then.initial } } } : {});
     setRequest(undefined);
     setTarget(undefined);
     setPast([]);
@@ -161,6 +201,45 @@ export function App() {
     setTab(next);
   };
 
+  // A run of this case has something new: read it again, where one stands.
+  useEffect(() => {
+    if (!openFolder) return;
+    let fresh = false;
+    let elsewhere = false;
+    for (const job of jobs) {
+      if (job.loaded <= (seen.current.get(job.id) ?? 0)) continue;
+      seen.current.set(job.id, job.loaded);
+      // Another computer's results leave the screens as they are; only its name may be new.
+      if (!sameFolder(job.folder, openFolder)) {
+        elsewhere = true;
+        continue;
+      }
+      fresh = true;
+      if (!byHand.current.has(job.id)) continue;
+      byHand.current.delete(job.id);
+      // With something failed or skipped the screen stays on the Case tab, where the run is listed.
+      const good = (job.state === "done" || active(job)) && !job.problems.length;
+      if (good && tabNow.current === "Case") show(job.kind === "disk" ? "Overview" : "Artifacts");
+    }
+    if (fresh) {
+      localStorage.setItem("caseFolder", openFolder);
+      // Reading again drops filters and places in the lists, so not from under the reader.
+      if (opened === 0 || tab === "Case") reload();
+      else setNewResults(true);
+    } else if (elsewhere) {
+      api.computers().then(setComputers, (e) => setError(String(e)));
+    }
+  }, [jobs, openFolder]);
+
+  // Read again after an opening or a run: parsing can give a computer its name.
+  useEffect(() => {
+    if (!openFolder) return;
+    let current = true;
+    api.computers().then((list) => current && setComputers(list), (e) => current && setError(String(e)));
+    return () => {
+      current = false;
+    };
+  }, [openFolder, opened]);
   useEffect(() => {
     api.defaultCaseFolder().then((path) => setFolder((typed) => typed || path));
   }, []);
@@ -189,7 +268,11 @@ export function App() {
     );
   const table = jumps.Artifacts;
 
+  const lastName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop();
+  const several = computers.length > 1;
+
   return (
+    <Computers.Provider value={{ list: computers, open: openComputer }}>
     <SearchEverywhere.Provider value={everywhere}>
     <Trace.Provider value={trace}>
     <OpenFile.Provider value={setViewing}>
@@ -209,8 +292,17 @@ export function App() {
           ))}
         </nav>
         <span className="right">
-          <TimeControl />
-          {openFolder && <span className="case" title={openFolder}>{openFolder.split(/[\\/]/).filter(Boolean).pop()}</span>}
+          {newResults && <button className="primary" title="A run brought more results: read the case again to see them" onClick={reload}>Show new results</button>}
+          {openFolder && !several && <span className="case" title={openFolder}>{lastName(openFolder)}</span>}
+          {several && (
+            <>
+              <span className="case" title={computers[0].folder}>{lastName(computers[0].folder)}</span>
+              <select aria-label="Computer" title="The computer of this case the screens show"
+                value={computers.find((c) => c.current)?.folder ?? ""} onChange={(e) => openComputer(e.target.value)}>
+                {computers.map((c) => <option key={c.folder} value={c.folder}>{c.name}</option>)}
+              </select>
+            </>
+          )}
         </span>
       </header>
       {tabs.length > 1 && (
@@ -230,7 +322,11 @@ export function App() {
             folder={folder} setFolder={setFolder} openFolder={openFolder}
             evidence={evidence} setEvidence={setEvidence}
             onError={setError} onSwitched={switched} onOpened={loaded}
+            jobs={jobs} onStarted={(id) => byHand.current.add(id)} wanted={wanted} onSettings={() => show("Settings")}
           />
+        </div>
+        <div className={tab === "Settings" ? "pane" : "pane off"}>
+          <Settings onError={setError} />
         </div>
         {pane("Overview", "", <Overview onOpen={open} onExecution={() => show("Execution")} onError={setError} />)}
         {pane("Execution", "", <Execution onOpen={open} onStep={step} onError={setError} />)}
@@ -238,6 +334,8 @@ export function App() {
         {pane("Trace", "", <Entity target={target} onOpen={open} onError={setError} />)}
         {pane("Search", "", <Search active={tab === "Search"} request={request} onOpen={open} onError={setError} />)}
         {pane("Indicators", "", <Indicators active={tab === "Indicators"} onOpen={open} onError={setError} />)}
+        {pane("Sigma", "", <Sigma onError={setError} />)}
+        {pane("YARA", "", <Yara onError={setError} />)}
         {pane("Timeline", `${jumps.Timeline?.id}`, <Timeline initial={jumps.Timeline?.initial} onError={setError} />)}
         {pane("Artifacts", `${table?.id}`, <Tables open={table?.source} initial={table?.initial} onError={setError} />)}
         {pane("Files", `${jumps.Files?.id}`, <Tables fixed="files" initial={jumps.Files?.initial} onError={setError} />)}
@@ -266,6 +364,7 @@ export function App() {
           </section>
         </div>
       </div>
+      <Jobs jobs={jobs} onError={setError} />
       {viewing && <FileView key={viewing} path={viewing} onClose={closeViewer} />}
       {following && <StreamView what={following} onClose={closeStream} />}
     </FollowStream.Provider>
@@ -276,5 +375,6 @@ export function App() {
     </OpenFile.Provider>
     </Trace.Provider>
     </SearchEverywhere.Provider>
+    </Computers.Provider>
   );
 }

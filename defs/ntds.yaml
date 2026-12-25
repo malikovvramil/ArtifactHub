@@ -1,0 +1,18 @@
+# Built in: the accounts of a domain controller, their password hashes and groups, from NTDS.dit.
+id: ntds
+name: Domain accounts (NTDS.dit)
+exe: ""
+wave: 3
+mode: native
+select: ['(^|/)NTDS/ntds\.dit$']
+# The key that opens the database is in the SYSTEM hive of the same computer.
+also: ['(^|/)Windows/System32/config/SYSTEM(\.LOG\d)?$']
+args: []
+outputs:
+  - match: 'ntds_accounts\.csv$'
+    table: ntds_accounts
+    events:
+      - {time: Created, type: "Domain account created", user: "{User}", description: "{Type} {User} (RID {RID})"}
+      - {time: PasswordSet, type: "Domain password set", user: "{User}", description: "{Type} {User}"}
+  - match: 'ntds_groups\.csv$'
+    table: ntds_groups

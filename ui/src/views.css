@@ -1,5 +1,4 @@
 /* Views of the file viewer. Colours and base controls come from style.css. */
-.viewer-time { margin-left: auto; user-select: none; }
 .viewer-bar input.wide-input { flex: 0 1 360px; min-width: 180px; }
 .grid tbody tr.opens { cursor: pointer; }
 .grid td.entry-name { max-width: 640px; }

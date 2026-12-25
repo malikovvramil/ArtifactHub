@@ -271,6 +271,18 @@ impl Source {
         Ok(data)
     }
 
+    /// The file's content, handed to `out` piece by piece.
+    pub fn copy_to(&self, item: &Item, out: &mut impl io::Write) -> Result<()> {
+        match self {
+            Source::Ad1(image, entries) => image.copy_to(&entries[item.index], out)?,
+            Source::Folder(root) => {
+                io::copy(&mut std::fs::File::open(root.join(&item.path))?, out)?;
+            }
+            Source::Disk(disk) => disk.copy_to(item.index, out)?,
+        }
+        Ok(())
+    }
+
     /// The first `count` bytes, without reading the rest of the file.
     pub fn head(&self, item: &Item, count: usize) -> Result<Vec<u8>> {
         struct Head(Vec<u8>, usize);
@@ -312,13 +324,7 @@ impl Source {
         let file = io::BufWriter::new(file);
         let mut out = Hashing { inner: file, md5: Md5::new(), sha256: Sha256::new() };
         let copied: Result<()> = (|| {
-            match self {
-                Source::Ad1(image, entries) => image.copy_to(&entries[item.index], &mut out)?,
-                Source::Folder(root) => {
-                    io::copy(&mut std::fs::File::open(root.join(&item.path))?, &mut out)?;
-                }
-                Source::Disk(disk) => disk.copy_to(item.index, &mut out)?,
-            }
+            self.copy_to(item, &mut out)?;
             out.flush()?;
             Ok(())
         })();

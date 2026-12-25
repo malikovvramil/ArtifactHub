@@ -1,0 +1,22 @@
+# Built in: local accounts, LSA secrets and cached domain logons, from the registry hives.
+id: sam
+name: Local accounts and secrets (SAM, SECURITY)
+exe: ""
+wave: 3
+mode: native
+select: ['(^|/)Windows/System32/config/SAM$']
+# The key that opens them is in SYSTEM; the logs hold what was not yet written to a hive.
+also: ['(^|/)Windows/System32/config/(SAM\.LOG\d|SECURITY(\.LOG\d)?|SYSTEM(\.LOG\d)?)$']
+args: []
+outputs:
+  - match: 'sam_accounts\.csv$'
+    table: sam_accounts
+    events:
+      - {time: PasswordSet, type: "Local password set", user: "{User}", description: "Account {User} (RID {RID})"}
+      - {time: LastLogon, type: "Local account last logon", user: "{User}", description: "Account {User} (RID {RID})"}
+  - match: 'lsa_secrets\.csv$'
+    table: lsa_secrets
+    events:
+      - {time: Updated, type: "LSA secret updated", description: "{Name}"}
+  - match: 'cached_logons\.csv$'
+    table: cached_logons

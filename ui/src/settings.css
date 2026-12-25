@@ -1,0 +1,10 @@
+.page.st-page { align-items: center; gap: 16px; }
+.st-page > *, .page.st-page label:not(.check) { width: min(720px, 100%); }
+.st-page h2 { margin: 0; font-size: 20px; }
+.st-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.st-card h3 { margin: 0; font-size: 14px; }
+.st-card .note { padding: 0; margin: 0; }
+.st-card section { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.st-card section .row input { flex: 1; min-width: 0; }
+.st-line { align-items: center; gap: 10px; }
+.st-path { margin: 0; user-select: text; overflow-wrap: anywhere; }

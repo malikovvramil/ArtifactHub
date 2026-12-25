@@ -122,21 +122,11 @@ impl Viewer {
             }
             return Ok(Opened { path: path.to_string(), local, md5_ok: None });
         }
-        let folder: String = case
-            .db
-            .query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get(0))
-            .map_err(|_| anyhow!("the case has no evidence yet"))?;
-        // A run may have given the case other evidence since the listing was read.
-        if self.evidence.as_ref().is_some_and(|(from, _)| *from != folder) {
-            *self = Viewer::default();
-        }
+        let folder = self.follow(case)?;
         if let Some(known) = self.opened.get(path).filter(|o| o.local.is_file()) {
             return Ok(known.clone());
         }
-        if self.evidence.is_none() {
-            let listing = Evidence::open(Path::new(&folder))?;
-            self.evidence = Some((folder, listing));
-        }
+        self.listing(folder)?;
         let evidence = &self.evidence.as_ref().expect("just opened").1;
         let item = evidence.find(path).ok_or_else(|| anyhow!("this file is not in the evidence"))?;
         let key = format!("{:x}", Sha256::digest(item.path.as_bytes()));
@@ -157,6 +147,54 @@ impl Viewer {
         let opened = Opened { path: item.path.clone(), local: done.path, md5_ok: done.md5_ok };
         self.opened.insert(path.to_string(), opened.clone());
         Ok(opened)
+    }
+
+    pub fn sha256(&mut self, case: &Case, path: &str) -> Result<String> {
+        self.hash::<Sha256>(case, path)
+    }
+
+    pub fn sha1(&mut self, case: &Case, path: &str) -> Result<String> {
+        self.hash::<sha1::Sha1>(case, path)
+    }
+
+    /// A hash of a file's content. A file of the evidence is read where it is: no copy is made,
+    /// so nothing of it (it may be malware) lands on the examiner's disk.
+    fn hash<D: Digest + std::io::Write>(&mut self, case: &Case, path: &str) -> Result<String> {
+        if path.starts_with(crate::added::ROOT) {
+            return crate::web::file_hash::<D>(&crate::added::stored(case, path)?);
+        }
+        if path.starts_with("case:") {
+            // A file the case made itself: it is already on disk.
+            return crate::web::file_hash::<D>(&self.open(case, path)?.local);
+        }
+        let folder = self.follow(case)?;
+        self.listing(folder)?;
+        let evidence = &self.evidence.as_ref().expect("just opened").1;
+        let item = evidence.find(path).ok_or_else(|| anyhow!("this file is not in the evidence"))?;
+        let mut hash = D::new();
+        evidence.source.copy_to(item, &mut hash)?;
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The case's evidence folder; what was read from another one is dropped.
+    fn follow(&mut self, case: &Case) -> Result<String> {
+        let folder: String = case
+            .db
+            .query_row("SELECT value FROM info WHERE key = 'evidence'", [], |r| r.get(0))
+            .map_err(|_| anyhow!("the case has no evidence yet"))?;
+        // A run may have given the case other evidence since the listing was read.
+        if self.evidence.as_ref().is_some_and(|(from, _)| *from != folder) {
+            *self = Viewer::default();
+        }
+        Ok(folder)
+    }
+
+    fn listing(&mut self, folder: String) -> Result<()> {
+        if self.evidence.is_none() {
+            let listing = Evidence::open(Path::new(&folder))?;
+            self.evidence = Some((folder, listing));
+        }
+        Ok(())
     }
 }
 
@@ -467,6 +505,21 @@ mod tests {
         let part = sqlite_rows(&path, "t", 0, 1000).unwrap();
         assert!(!part.rows.is_empty() && part.rows.len() < 201, "{}", part.rows.len());
         assert!(part.error.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_is_hashed_without_a_copy() {
+        let dir = std::env::temp_dir().join(format!("ah-hash-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("evidence")).unwrap();
+        std::fs::write(dir.join("evidence").join("a.txt"), "abc").unwrap();
+        let case = Case::open(&dir.join("case")).unwrap();
+        case.set("evidence", &dir.join("evidence").to_string_lossy()).unwrap();
+        let mut viewer = Viewer::default();
+        assert_eq!(viewer.sha256(&case, "a.txt").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(viewer.sha1(&case, "a.txt").unwrap(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert!(!case.folder.join("view").exists(), "a copy was written into the case");
+        drop(case);
         let _ = std::fs::remove_dir_all(dir);
     }
 

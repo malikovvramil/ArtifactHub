@@ -1,13 +1,13 @@
-//! VirusTotal, only when the examiner asks. One SHA-256 per request and nothing else; files are
-//! never uploaded. The examiner's own key is kept encrypted for their Windows account.
+//! VirusTotal, only when the examiner asks. Here one SHA-256 per request and nothing else (ti.rs
+//! asks about the other kinds of indicator); files are never uploaded. The examiner's own key is kept encrypted for their Windows account.
 use crate::case::Case;
-use crate::{toolmgr, web};
+use crate::{stop, toolmgr, web};
 use anyhow::{bail, Context, Result};
 use duckdb::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A free key allows four requests a minute.
@@ -48,19 +48,12 @@ pub fn lookup(sha256: &str) -> Result<Report> {
         bail!("not a SHA-256 value");
     }
     let hash = sha256.to_ascii_lowercase();
-    // One request at a time, so two callers can not break the limit together.
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Held over the look at the cache, so two callers do not ask about one hash twice.
+    let mut last = turn();
     if let Some(found) = cache().remove(&hash) {
         return Ok(found);
     }
-    let key = web::key(KEY)?;
-    if let Some(wait) = last.and_then(|t| GAP.checked_sub(t.elapsed())) {
-        std::thread::sleep(wait);
-    }
-    let answer = ask(&hash, &key);
-    *last = Some(Instant::now());
-    let (status, body) = answer?;
+    let (status, body) = send(&mut last, &format!("files/{hash}"))?;
     let report = read(status, &body)?;
     // An unknown file may be known tomorrow, so only real answers are kept.
     if report.result != "unknown" {
@@ -71,9 +64,29 @@ pub fn lookup(sha256: &str) -> Result<Report> {
     Ok(report)
 }
 
-fn ask(hash: &str, key: &str) -> Result<(u16, String)> {
-    let config = format!("url = \"https://www.virustotal.com/api/v3/files/{hash}\"\nheader = \"x-apikey: {key}\"\n");
-    web::curl(&config).context("VirusTotal could not be reached")
+/// When the last request went. One request at a time, so callers can not break the limit together.
+fn turn() -> MutexGuard<'static, Option<Instant>> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn send(last: &mut Option<Instant>, path: &str) -> Result<(u16, String)> {
+    let key = web::key(KEY)?;
+    // "Cancel" or "Stop" ends the wait, and then nothing is sent.
+    while last.is_some_and(|t| t.elapsed() < GAP) {
+        stop::check()?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop::check()?;
+    let config = format!("url = \"https://www.virustotal.com/api/v3/{path}\"\nheader = \"x-apikey: {key}\"\n");
+    let answer = web::curl(&config).context("VirusTotal could not be reached");
+    *last = Some(Instant::now());
+    answer
+}
+
+/// One request under the API at the pace of a free key, for ti.rs.
+pub(crate) fn request(path: &str) -> Result<(u16, String)> {
+    send(&mut turn(), path)
 }
 
 fn read(status: u16, body: &str) -> Result<Report> {

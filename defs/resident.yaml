@@ -1,0 +1,11 @@
+# Built in: the text of small files, which NTFS keeps inside the $MFT record itself.
+id: resident
+name: Small and deleted files kept in the MFT
+exe: ""
+wave: 3
+mode: native
+select: ['(^|/)\$MFT$']
+args: []
+outputs:
+  - match: 'resident_files\.csv$'
+    table: resident_files

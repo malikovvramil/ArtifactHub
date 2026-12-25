@@ -33,7 +33,7 @@ const COLUMNS: [&str; 7] = ["kind", "value", "count", "tables", "first_seen", "l
 /// Endings a name in running text may have. Those that are also everyday file extensions or words
 /// in code (.sh, .py, .zip, .in, .to …) are in `AMBIGUOUS` and count only when the name is all the
 /// cell holds, as in a column of DNS queries.
-const ENDINGS: &str = "com net org edu gov mil int info biz xyz online site shop store club icu cyou top vip wang work live life world \
+pub(crate) const ENDINGS: &str = "com net org edu gov mil int info biz xyz online site shop store club icu cyou top vip wang work live life world \
 today cloud dev page click fun space website tech digital network services solutions agency email host press pro mobi asia onion \
 ac ad ae af ag al ao ar at au az ba bd be bg bh bi bj bm bn bo br bs bt bw by bz ca cd cf cg ch ci ck cl cm cn co cr cu cv cw cx \
 cy cz de dj dk dm dz ec ee eg er es et eu fi fj fk fm fo fr ga gd ge gf gg gh gi gl gm gn gp gq gr gt gu gw gy hk hm hn hr ht hu \
@@ -377,7 +377,7 @@ impl Collected {
 
 fn text_columns(case: &Case, table: &str) -> Result<Vec<String>> {
     let mut stmt = case.db.prepare(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = ? AND data_type = 'VARCHAR' ORDER BY ordinal_position",
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ? AND table_catalog = current_database() AND data_type = 'VARCHAR' ORDER BY ordinal_position",
     )?;
     let rows = stmt.query_map(params![table], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -386,6 +386,8 @@ fn text_columns(case: &Case, table: &str) -> Result<Vec<String>> {
 /// Everything holding evidence text. `events` repeats these tables; the rest is the app's own.
 fn sources(case: &Case) -> Result<Vec<String>> {
     let mut list = tool_tables(case)?;
+    // Sigma hits repeat the event logs; YARA hits hold the words of the rules' authors.
+    list.retain(|t| t != crate::sigma::TABLE && t != crate::yara::TABLE);
     list.push("files".into());
     // File contents and the MFT are the largest and noisiest; they go last, so that if a kind
     // fills up it is with what the logs and the registry named.
@@ -468,7 +470,7 @@ fn info(case: &Case, key: &str) -> Option<String> {
 }
 
 fn built(case: &Case) -> Result<bool> {
-    Ok(case.db.query_row("SELECT count(*) > 0 FROM information_schema.tables WHERE table_name = 'indicators'", [], |r| r.get(0))?)
+    Ok(case.db.query_row("SELECT count(*) > 0 FROM information_schema.tables WHERE table_name = 'indicators' AND table_catalog = current_database()", [], |r| r.get(0))?)
 }
 
 /// Read every text column of the case and replace the list. Returns how many indicators it has.
