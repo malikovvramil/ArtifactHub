@@ -9,7 +9,8 @@ anyhow = "1"
 compressed-rtf = "1"
 encoding_rs = "0.8"
 outlook-pst = "1.2"
-duckdb = { version = "1", features = ["bundled"] }
+# ICU is built in: DuckDB would otherwise download it on first use.
+duckdb = { version = "1", features = ["bundled", "bundled-icu"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 include_dir = "0.7"
 imagesize = "0.15"

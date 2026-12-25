@@ -21,7 +21,6 @@ import { resetTi } from "./ti";
 import { Overview } from "./Overview";
 import { forgetSearch, Search } from "./Search";
 import { Tables } from "./Tables";
-import { TimeControl } from "./TimeControl";
 import { Timeline } from "./Timeline";
 import { Settings } from "./Settings";
 import { forgetPasswordCheck } from "./Passwords";
@@ -293,7 +292,6 @@ export function App() {
           ))}
         </nav>
         <span className="right">
-          <TimeControl />
           {newResults && <button className="primary" title="A run brought more results: read the case again to see them" onClick={reload}>Show new results</button>}
           {openFolder && !several && <span className="case" title={openFolder}>{lastName(openFolder)}</span>}
           {several && (
